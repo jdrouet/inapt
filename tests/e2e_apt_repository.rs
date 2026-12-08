@@ -401,7 +401,7 @@ cat /etc/apt/sources.list.d/inapt.list
 
 # Run apt-get update
 echo "Verifying signed repository (no trusted=yes)..."
-apt-get update 2>&1
+apt-get update --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/inapt.list -o Dir::Etc::sourceparts=- 2>&1
 
 # Verify the inapt repository was accessed by checking if packages are available
 echo "Checking available packages from inapt..."
@@ -495,6 +495,9 @@ echo "=== APT client test completed ==="
 
     if exit_code != 0 {
         bail!("apt-get update failed with exit code {}", exit_code);
+    }
+    if logs.contains("Conflicting distribution") {
+        bail!("apt-get update reported a conflicting distribution");
     }
 
     // Verify the logs contain expected output

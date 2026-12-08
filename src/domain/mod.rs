@@ -297,7 +297,7 @@ impl Config {
         Cow::Borrowed("Debian")
     }
     pub const fn default_suite() -> Cow<'static, str> {
-        Cow::Borrowed("Stable")
+        Cow::Borrowed("stable")
     }
     pub const fn default_version() -> Cow<'static, str> {
         Cow::Borrowed("0.1.0")
@@ -805,6 +805,14 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn should_default_to_stable_when_suite_is_omitted() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.suite, "stable");
+        let config: Config = toml::from_str("suite = \"Stable\"").unwrap();
+        assert_eq!(config.suite, "Stable");
+    }
 
     struct UniqueClock;
 
