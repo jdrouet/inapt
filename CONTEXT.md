@@ -71,7 +71,7 @@ The APT index for one component and one architecture.
 _Avoid_: package list, package index
 
 **Suite**:
-The name a client writes in its `deb` line to pick the distribution; inapt serves exactly one suite, `stable` by default.
+The distribution name in a client's `deb` line. inapt serves exactly one suite, always reached as `stable`; the Release file's Suite field names it and defaults to `stable`.
 _Avoid_: dist, distribution, channel
 
 **Codename**:
@@ -95,7 +95,7 @@ An APT file holding package descriptions for one language; only English carries 
 _Avoid_: i18n file, description file
 
 **Pool**:
-The APT location from which package files are downloaded; inapt answers it with a Package download.
+The APT location under which package files are requested; each request there is a Package download.
 _Avoid_: downloads
 
 **By-hash**:
@@ -111,7 +111,7 @@ _Avoid_: APK index, Packages (for APK)
 ### Operation
 
 **Sync**:
-One pass over every configured GitHub repository that processes GitHub Releases not yet scanned and stores their packages. APT rebuilds its Release file and Packages files at the end of a sync, and keeps the previous ones if every GitHub repository failed; APK builds its APKINDEX when a client requests it.
+One pass over every configured GitHub repository that processes GitHub Releases not yet scanned and stores their packages. APT rebuilds its Release file and Packages files at the end of a sync, and keeps the previous ones if every GitHub repository failed, unless none were published yet; APK builds its APKINDEX when a client requests it.
 _Avoid_: refresh, update, poll, import, scan
 
 **Scanned release**:
