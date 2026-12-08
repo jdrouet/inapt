@@ -70,6 +70,7 @@ const SQL_SELECT_ALL_DEB_ASSETS: &str = r#"
            pkg_name, pkg_version, pkg_section, pkg_priority, pkg_architecture,
            pkg_maintainer, pkg_description, pkg_others, file_size, file_sha256
     FROM deb_assets
+    ORDER BY id
 "#;
 
 const SQL_INSERT_APK_ASSETS_BATCH: &str = r#"
@@ -365,7 +366,9 @@ impl SqliteStorage {
         for name in arch_names {
             separated.push_bind(*name);
         }
-        separated.push_unseparated(")");
+        // Order and dedup must reproduce the hashes stored at sync time: the builder sorts
+        // by name then version, and the highest asset id wins a duplicate.
+        separated.push_unseparated(") ORDER BY pkg_name, pkg_version, id");
 
         let all_packages: Vec<SqliteWrapper<Package>> =
             query_builder.build_query_as().fetch_all(pool).await?;
@@ -373,9 +376,18 @@ impl SqliteStorage {
         let mut map: HashMap<String, Vec<Package>> = HashMap::new();
         for pkg in all_packages {
             let pkg = pkg.into_inner();
-            map.entry(pkg.metadata.control.architecture.clone())
-                .or_default()
-                .push(pkg);
+            let list = map
+                .entry(pkg.metadata.control.architecture.clone())
+                .or_default();
+            match list.last_mut() {
+                Some(last)
+                    if last.metadata.control.package == pkg.metadata.control.package
+                        && last.metadata.control.version == pkg.metadata.control.version =>
+                {
+                    *last = pkg;
+                }
+                _ => list.push(pkg),
+            }
         }
         Ok(map)
     }
@@ -877,9 +889,18 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io::Write;
+    use std::marker::PhantomData;
+
+    use flate2::write::GzEncoder;
+    use sha2::Digest;
 
     use super::*;
-    use crate::domain::prelude::{ApkPackageStore, PackageStore, ReleaseStore, ReleaseTracker};
+    use crate::domain::prelude::{
+        ApkPackageStore, AptRepositoryReader, AptRepositoryWriter, MockDebMetadataExtractor,
+        MockPGPCipher, MockPackageSource, PackageStore, ReleaseIdentifier, ReleaseKind,
+        ReleaseStore, ReleaseTracker,
+    };
 
     async fn create_test_storage() -> SqliteStorage {
         let temp_dir = temp_file::empty();
@@ -1477,5 +1498,102 @@ mod tests {
         let packages = storage.list_all_apk_packages().await.unwrap();
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].metadata.version, "2.0.0-r0");
+    }
+
+    fn restart_package(asset_id: u64, release_id: u64, name: &str, sha256: &str) -> Package {
+        let mut package = create_test_package(asset_id, release_id);
+        package.metadata.control.package = name.to_string();
+        package.metadata.file.sha256 = sha256.to_string();
+        package.asset.filename = format!("{name}_1.0.0_amd64.deb");
+        package
+    }
+
+    fn restart_service(
+        storage: &SqliteStorage,
+    ) -> crate::domain::AptRepositoryService<
+        chrono::Utc,
+        MockPackageSource,
+        SqliteStorage,
+        MockDebMetadataExtractor,
+        MockPGPCipher,
+        SqliteStorage,
+        SqliteStorage,
+    > {
+        crate::domain::AptRepositoryService {
+            config: Arc::new(crate::domain::Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec![],
+            }),
+            clock: PhantomData,
+            package_source: MockPackageSource::new(),
+            release_storage: storage.clone(),
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: storage.clone(),
+            package_store: storage.clone(),
+        }
+    }
+
+    async fn assert_packages_match_release(svc: &impl AptRepositoryReader) -> String {
+        let release = svc.release_metadata().await.unwrap().unwrap();
+        let arch = release
+            .architectures
+            .iter()
+            .find(|a| a.name == "amd64")
+            .unwrap();
+        let plain = svc.packages_file("amd64").await.unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(plain.as_bytes())),
+            arch.plain_sha256
+        );
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(&gz)),
+            arch.compressed_sha256
+        );
+        plain
+    }
+
+    #[tokio::test]
+    async fn should_serve_packages_matching_release_hashes_when_storage_reopened() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            let rel = |release_id| ReleaseIdentifier {
+                repo_owner: "owner".into(),
+                repo_name: "repo".into(),
+                release_id,
+            };
+            storage
+                .mark_releases_scanned(ReleaseKind::Deb, &[rel(1), rel(2)])
+                .await
+                .unwrap();
+            storage
+                .insert_packages(&[
+                    restart_package(1, 1, "zeta", "z"),
+                    restart_package(2, 1, "alpha", "a-old"),
+                    restart_package(3, 2, "alpha", "a-new"),
+                ])
+                .await
+                .unwrap();
+            let svc = restart_service(&storage);
+            svc.synchronize().await.unwrap();
+            assert_packages_match_release(&svc).await;
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let plain = assert_packages_match_release(&restart_service(&storage)).await;
+
+        assert_eq!(plain.matches("Package: alpha\n").count(), 1);
+        assert!(plain.contains("SHA256: a-new"));
+        assert!(!plain.contains("a-old"));
     }
 }
