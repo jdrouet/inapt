@@ -585,16 +585,20 @@ where
             }
         }
 
-        // Rebuild release metadata from all stored packages
-        let all_packages = self.package_store.list_all_packages().await?;
-        let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
-        for package in all_packages {
-            builder.insert(package);
+        // Every repo failed means nothing new was stored, so the cached release stays.
+        let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
+        if !all_failed {
+            // Rebuild release metadata from all stored packages
+            let all_packages = self.package_store.list_all_packages().await?;
+            let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
+            for package in all_packages {
+                builder.insert(package);
+            }
+            let release = builder.build::<C>()?;
+            self.release_storage.insert_release(release).await;
         }
-        let release = builder.build::<C>()?;
 
         if errors.is_empty() {
-            self.release_storage.insert_release(release).await;
             Ok(())
         } else {
             Err(anyhow::anyhow!("synchronization failed"))
@@ -1180,6 +1184,92 @@ SHA256:
         };
         let result = AptRepositoryWriter::synchronize(&service).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_publish_release_when_one_repository_fails() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["owner/good".to_string(), "owner/bad".to_string()],
+        });
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_releases_with_assets()
+            .returning(|repo| {
+                let result = if repo == "owner/bad" {
+                    Err(anyhow::anyhow!("fail"))
+                } else {
+                    Ok(vec![])
+                };
+                Box::pin(async move { result })
+            });
+
+        let mut mock_package_store = MockPackageStore::new();
+        mock_package_store.expect_list_all_packages().returning(|| {
+            Box::pin(async {
+                Ok(vec![Package {
+                    metadata: PackageMetadata {
+                        control: PackageControl {
+                            package: "good-pkg".to_string(),
+                            version: "1.0.0".to_string(),
+                            section: Some("main".to_string()),
+                            priority: "optional".to_string(),
+                            architecture: "amd64".to_string(),
+                            maintainer: "Tester <test@example.com>".to_string(),
+                            description: vec!["A good package".to_string()],
+                            others: HashMap::new(),
+                        },
+                        file: FileMetadata {
+                            size: 1234,
+                            sha256: "goodsha".to_string(),
+                        },
+                    },
+                    asset: DebAsset {
+                        repo_owner: "owner".to_string(),
+                        repo_name: "good".to_string(),
+                        release_id: 1,
+                        asset_id: 100,
+                        filename: "good-pkg_1.0.0_amd64.deb".to_string(),
+                        url: "http://example.com/good-pkg_1.0.0_amd64.deb".to_string(),
+                        size: 1234,
+                        sha256: None,
+                    },
+                }])
+            })
+        });
+
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_insert_release()
+            .withf(|release| {
+                release.architectures.iter().any(|arch| {
+                    arch.packages
+                        .iter()
+                        .any(|p| p.metadata.control.package == "good-pkg")
+                })
+            })
+            .times(1)
+            .returning(|_| Box::pin(async {}));
+
+        let mut service = AptRepositoryService {
+            config,
+            clock: PhantomData::<UniqueClock>,
+            package_source: mock_package_source,
+            release_storage: mock_release_store,
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: MockReleaseTracker::new(),
+            package_store: mock_package_store,
+        };
+        let result = AptRepositoryWriter::synchronize(&service).await;
+        assert!(result.is_err());
+        service.release_storage.checkpoint();
     }
 
     // AptRepositoryReader tests
