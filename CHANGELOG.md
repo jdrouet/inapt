@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `Packages` and `Packages.gz` now match the `Release` checksums after a restart: reload order, duplicate name+version, extra field order and full gzip write are fixed. Extra control fields are now written in alphabetical order; an existing database serves matching files after the first sync on the new version.
+
 ## [0.3.5](https://github.com/jdrouet/inapt/compare/v0.3.4...v0.3.5) - 2026-07-09
 
 ### Fixed
