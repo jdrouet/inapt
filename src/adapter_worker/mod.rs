@@ -128,15 +128,72 @@ where
     }
 }
 
-fn on_sync_result(failures: &mut u32, has_error: bool, _interval: Duration) -> Option<Duration> {
+fn on_sync_result(failures: &mut u32, has_error: bool, interval: Duration) -> Option<Duration> {
     if has_error {
-        *failures += 1;
-        let wait = Duration::from_secs(u64::from(*failures) * 30);
+        *failures = failures.saturating_add(1);
+        let wait = retry_delay(*failures, interval);
         tracing::error!(wait = wait.as_secs(), "synchro failed, retrying later");
         Some(wait)
     } else {
         *failures = 0;
         tracing::info!("synchro completed");
         None
+    }
+}
+
+// Exponential backoff capped at the sync interval so a failing repository cannot exhaust the GitHub rate limit.
+fn retry_delay(failures: u32, interval: Duration) -> Duration {
+    Duration::from_secs(30)
+        .saturating_mul(2u32.saturating_pow(failures.saturating_sub(1)))
+        .min(interval)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INTERVAL: Duration = Duration::from_secs(60 * 60 * 12);
+
+    fn secs(value: u64) -> Option<Duration> {
+        Some(Duration::from_secs(value))
+    }
+
+    #[test]
+    fn should_double_the_delay_and_reset_when_sync_succeeds() {
+        let mut failures = 0;
+        let results: Vec<_> = [true, true, true, false, true]
+            .into_iter()
+            .map(|has_error| on_sync_result(&mut failures, has_error, INTERVAL))
+            .collect();
+        assert_eq!(results, [secs(30), secs(60), secs(120), None, secs(30)]);
+    }
+
+    #[test]
+    fn should_grow_the_delay_exponentially_when_failures_repeat() {
+        let mut failures = 0;
+        let mut last = None;
+        for _ in 0..11 {
+            last = on_sync_result(&mut failures, true, INTERVAL);
+        }
+        assert_eq!(last, secs(30720));
+    }
+
+    #[test]
+    fn should_cap_the_delay_at_the_interval_when_failures_exceed_it() {
+        let mut failures = 11;
+        assert_eq!(on_sync_result(&mut failures, true, INTERVAL), secs(43200));
+    }
+
+    #[test]
+    fn should_not_overflow_when_failure_counter_is_saturated() {
+        let mut failures = u32::MAX;
+        assert_eq!(on_sync_result(&mut failures, true, INTERVAL), secs(43200));
+    }
+
+    #[test]
+    fn should_use_the_interval_when_it_is_shorter_than_the_first_delay() {
+        let mut failures = 0;
+        let interval = Duration::from_secs(10);
+        assert_eq!(on_sync_result(&mut failures, true, interval), secs(10));
     }
 }
