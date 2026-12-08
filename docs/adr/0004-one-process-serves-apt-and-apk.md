@@ -15,7 +15,8 @@ Both formats come from the same GitHub Releases, so one deployment serves both (
 
 ## Considered Options
 
-Not recorded.
+- Moving the APK routes under a prefix such as `/alpine/`: rejected, so that Alpine gets no prefix that Debian does not have.
+- Separate processes per format: no alternative was discussed. Not recorded.
 
 ## Consequences
 
