@@ -1777,10 +1777,23 @@ mod tests {
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 1);
     }
 
+    #[derive(Clone, Copy)]
     enum Fetch {
         Gone,
         Fails,
         Healthy,
+    }
+
+    fn fetched(id: u64, fetch: Fetch) -> anyhow::Result<Option<temp_file::TempFile>> {
+        match fetch {
+            Fetch::Gone => Ok(None),
+            Fetch::Fails => Err(anyhow::anyhow!("download failed")),
+            Fetch::Healthy => Ok(Some(
+                temp_file::empty()
+                    .with_contents(id.to_string().as_bytes())
+                    .unwrap(),
+            )),
+        }
     }
 
     async fn scanned_release_ids(storage: &SqliteStorage, kind: ReleaseKind) -> Vec<u64> {
@@ -1837,27 +1850,12 @@ mod tests {
                 ])
             })
         });
-        for (id, fetch) in fetches {
-            let id = *id;
-            let call = source
+        for &(id, fetch) in fetches {
+            source
                 .expect_fetch_deb()
                 .withf(move |asset| asset.asset_id == id)
-                .times(1);
-            match fetch {
-                Fetch::Gone => call.returning(|_| Box::pin(async { Ok(None) })),
-                Fetch::Fails => {
-                    call.returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }))
-                }
-                Fetch::Healthy => call.returning(move |_| {
-                    Box::pin(async move {
-                        Ok(Some(
-                            temp_file::empty()
-                                .with_contents(id.to_string().as_bytes())
-                                .unwrap(),
-                        ))
-                    })
-                }),
-            };
+                .times(1)
+                .returning(move |_| Box::pin(async move { fetched(id, fetch) }));
         }
         source
     }
@@ -1884,27 +1882,12 @@ mod tests {
                     ])
                 })
             });
-        for (id, fetch) in fetches {
-            let id = *id;
-            let call = source
+        for &(id, fetch) in fetches {
+            source
                 .expect_fetch_apk()
                 .withf(move |asset| asset.asset_id == id)
-                .times(1);
-            match fetch {
-                Fetch::Gone => call.returning(|_| Box::pin(async { Ok(None) })),
-                Fetch::Fails => {
-                    call.returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }))
-                }
-                Fetch::Healthy => call.returning(move |_| {
-                    Box::pin(async move {
-                        Ok(Some(
-                            temp_file::empty()
-                                .with_contents(id.to_string().as_bytes())
-                                .unwrap(),
-                        ))
-                    })
-                }),
-            };
+                .times(1)
+                .returning(move |_| Box::pin(async move { fetched(id, fetch) }));
         }
         source
     }
