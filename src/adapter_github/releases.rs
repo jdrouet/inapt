@@ -49,7 +49,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         let mut result = Vec::new();
         let repo_ref = Repository::new(repo_owner, repo_name);
         let mut release_stream = self.stream_releases(repo_ref);
-        while let Ok(Some(release)) = release_stream.next().await {
+        while let Some(release) = release_stream.next().await? {
             let assets: Vec<crate::domain::entity::DebAsset> = release
                 .assets
                 .into_iter()
@@ -94,7 +94,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         let mut result = Vec::new();
         let repo_ref = Repository::new(repo_owner, repo_name);
         let mut release_stream = self.stream_releases(repo_ref);
-        while let Ok(Some(release)) = release_stream.next().await {
+        while let Some(release) = release_stream.next().await? {
             let assets: Vec<crate::domain::entity::ApkAsset> = release
                 .assets
                 .into_iter()
@@ -119,5 +119,84 @@ impl crate::domain::prelude::PackageSource for super::Client {
             });
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::{StatusCode, Uri};
+
+    use crate::domain::prelude::PackageSource;
+
+    async fn client_for(app: Router) -> crate::adapter_github::Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+            listener, app,
+        )));
+        crate::adapter_github::Config {
+            base_url: format!("http://{addr}").into(),
+            max_retry: 0,
+            timeout: 5,
+            token: None,
+        }
+        .build()
+        .unwrap()
+    }
+
+    async fn not_found() -> (StatusCode, &'static str) {
+        (StatusCode::NOT_FOUND, r#"{"message":"Not Found"}"#)
+    }
+
+    async fn first_page_ok_then_rate_limited(uri: Uri) -> (StatusCode, &'static str) {
+        if uri.query().is_some_and(|q| q.ends_with("&page=1")) {
+            (
+                StatusCode::OK,
+                r#"[{"id":1,"draft":false,"prerelease":false,"assets":[]}]"#,
+            )
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"message":"API rate limit exceeded"}"#,
+            )
+        }
+    }
+
+    async fn no_release() -> (StatusCode, &'static str) {
+        (StatusCode::OK, "[]")
+    }
+
+    #[tokio::test]
+    async fn should_fail_when_repository_does_not_exist() {
+        let client = client_for(Router::new().fallback(not_found)).await;
+        assert!(client.stream_releases_with_assets("o/r").await.is_err());
+        assert!(client.stream_apk_releases_with_assets("o/r").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_fail_when_a_later_page_fails() {
+        let client = client_for(Router::new().fallback(first_page_ok_then_rate_limited)).await;
+        assert!(client.stream_releases_with_assets("o/r").await.is_err());
+        assert!(client.stream_apk_releases_with_assets("o/r").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_return_no_release_when_repository_has_none() {
+        let client = client_for(Router::new().fallback(no_release)).await;
+        assert!(
+            client
+                .stream_releases_with_assets("o/r")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            client
+                .stream_apk_releases_with_assets("o/r")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
