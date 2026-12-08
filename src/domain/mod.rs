@@ -630,9 +630,10 @@ where
             }
         }
 
-        // A failed repo stores no packages, so when every repo fails the published release is still current.
+        // When every repo fails the published release is still current, unless none is stored:
+        // that is a fresh install, so publish the empty one.
         let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
-        if !all_failed {
+        if !all_failed || self.release_storage.find_latest_release().await.is_none() {
             // Rebuild release metadata from all stored packages
             let all_packages = self.package_store.list_all_packages().await?;
             let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
@@ -672,7 +673,12 @@ impl ReleaseMetadataBuilder {
             .insert(package);
     }
 
-    fn build<C: prelude::Clock>(self) -> anyhow::Result<entity::ReleaseMetadata> {
+    fn build<C: prelude::Clock>(mut self) -> anyhow::Result<entity::ReleaseMetadata> {
+        // apt rejects a Release without hash entries, so an empty repository lists one empty architecture.
+        if self.architectures.is_empty() {
+            self.architectures
+                .insert("amd64".into(), ArchitectureMetadataBuilder::default());
+        }
         let architectures: Vec<entity::ArchitectureMetadata> = self
             .architectures
             .into_iter()
@@ -838,6 +844,34 @@ mod tests {
         fn now() -> chrono::DateTime<chrono::Utc> {
             chrono::DateTime::from_timestamp(949453322, 0).unwrap()
         }
+    }
+
+    #[test]
+    fn should_list_default_architecture_when_release_has_no_packages() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["testrepo".to_string()],
+        });
+        let release = ReleaseMetadataBuilder::new(config)
+            .build::<UniqueClock>()
+            .unwrap();
+        assert_eq!(release.architectures.len(), 1);
+        let arch = &release.architectures[0];
+        assert_eq!(arch.name, "amd64");
+        assert!(arch.packages.is_empty());
+        assert_eq!(arch.plain_size, 0);
+        assert_eq!(
+            arch.plain_sha256,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let serialized = release.serialize().to_string();
+        assert!(serialized.contains(" main/binary-amd64/Packages\n"));
+        assert!(serialized.contains(" main/i18n/Translation-en\n"));
     }
 
     #[test]
@@ -1201,8 +1235,17 @@ SHA256:
         service.release_storage.checkpoint();
     }
 
-    #[tokio::test]
-    async fn should_do_synchronize_with_error() {
+    fn single_failing_repository_service(
+        release_storage: MockReleaseStore,
+    ) -> AptRepositoryService<
+        UniqueClock,
+        MockPackageSource,
+        MockReleaseStore,
+        MockDebMetadataExtractor,
+        MockPGPCipher,
+        MockReleaseTracker,
+        MockPackageStore,
+    > {
         let config = Arc::new(Config {
             origin: "TestOrigin".into(),
             label: "TestLabel".into(),
@@ -1218,23 +1261,69 @@ SHA256:
             .expect_stream_releases_with_assets()
             .returning(|_repo| Box::pin(async { Err(anyhow::anyhow!("fail")) }));
 
-        let mock_release_store = MockReleaseStore::new();
-
         let mut mock_package_store = MockPackageStore::new();
         mock_package_store
             .expect_list_all_packages()
             .returning(|| Box::pin(async { Ok(vec![]) }));
 
-        let service = AptRepositoryService {
+        AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
             package_source: mock_package_source,
-            release_storage: mock_release_store,
+            release_storage,
             deb_extractor: MockDebMetadataExtractor::new(),
             pgp_cipher: MockPGPCipher::new(),
             release_tracker: MockReleaseTracker::new(),
             package_store: mock_package_store,
+        }
+    }
+
+    #[tokio::test]
+    async fn should_publish_empty_release_when_every_repository_fails_on_fresh_install() {
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_find_latest_release()
+            .times(1)
+            .returning(|| Box::pin(async { None }));
+        mock_release_store
+            .expect_insert_release()
+            .withf(|release| {
+                release.architectures.len() == 1
+                    && release.architectures[0].name == "amd64"
+                    && release.architectures[0].packages.is_empty()
+            })
+            .times(1)
+            .returning(|_| Box::pin(async {}));
+
+        let service = single_failing_repository_service(mock_release_store);
+        let result = AptRepositoryWriter::synchronize(&service).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_keep_previous_release_when_every_repository_fails() {
+        let mut mock_release_store = MockReleaseStore::new();
+        let existing = crate::domain::entity::ReleaseMetadata {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            date: chrono::Utc::now(),
+            architectures: vec![],
+            components: vec!["main".to_string()],
+            description: "Test repo".into(),
+            translation: Default::default(),
         };
+        mock_release_store
+            .expect_find_latest_release()
+            .returning(move || {
+                let existing = existing.clone();
+                Box::pin(async move { Some(existing) })
+            });
+        mock_release_store.expect_insert_release().times(0);
+
+        let service = single_failing_repository_service(mock_release_store);
         let result = AptRepositoryWriter::synchronize(&service).await;
         assert!(result.is_err());
     }
