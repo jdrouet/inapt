@@ -898,9 +898,9 @@ mod tests {
 
     use super::*;
     use crate::domain::prelude::{
-        ApkPackageStore, AptRepositoryReader, AptRepositoryWriter, MockDebMetadataExtractor,
-        MockPGPCipher, MockPackageSource, PackageStore, ReleaseIdentifier, ReleaseKind,
-        ReleaseStore, ReleaseTracker,
+        ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
+        MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
+        MockRsaSigner, PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseStore, ReleaseTracker,
     };
 
     async fn create_test_storage() -> SqliteStorage {
@@ -1511,6 +1511,7 @@ mod tests {
 
     fn restart_service(
         storage: &SqliteStorage,
+        repositories: Vec<String>,
     ) -> crate::domain::AptRepositoryService<
         chrono::Utc,
         MockPackageSource,
@@ -1528,7 +1529,7 @@ mod tests {
                 version: "v".into(),
                 codename: "c".into(),
                 description: "d".into(),
-                repositories: vec![],
+                repositories,
             }),
             clock: PhantomData,
             package_source: MockPackageSource::new(),
@@ -1585,16 +1586,163 @@ mod tests {
                 ])
                 .await
                 .unwrap();
-            let svc = restart_service(&storage);
+            let svc = restart_service(&storage, vec![]);
             svc.synchronize().await.unwrap();
             assert_packages_match_release(&svc).await;
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let plain = assert_packages_match_release(&restart_service(&storage)).await;
+        let plain = assert_packages_match_release(&restart_service(&storage, vec![])).await;
 
         assert_eq!(plain.matches("Package: alpha\n").count(), 1);
         assert!(plain.contains("SHA256: a-new"));
         assert!(!plain.contains("a-old"));
+    }
+
+    fn apk_service(
+        storage: &SqliteStorage,
+        package_source: MockPackageSource,
+        apk_extractor: MockApkMetadataExtractor,
+    ) -> crate::domain::ApkRepositoryService<
+        MockPackageSource,
+        MockApkMetadataExtractor,
+        MockRsaSigner,
+        SqliteStorage,
+        SqliteStorage,
+    > {
+        crate::domain::ApkRepositoryService {
+            config: Arc::new(crate::domain::Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec!["owner/repo".to_string()],
+            }),
+            package_source,
+            apk_extractor,
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: storage.clone(),
+            apk_package_store: storage.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn should_retry_deb_release_when_download_failed() {
+        let storage = create_test_storage().await;
+        let release = || crate::domain::entity::ReleaseWithAssets {
+            release_id: 1,
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            assets: vec![create_test_package(100, 1).asset],
+        };
+        let source = |mut source: MockPackageSource| {
+            source
+                .expect_stream_releases_with_assets()
+                .returning(move |_| Box::pin(async move { Ok(vec![release()]) }));
+            source
+        };
+        let repos = vec!["owner/repo".to_string()];
+
+        let mut failing = source(MockPackageSource::new());
+        failing
+            .expect_fetch_deb()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }));
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = failing;
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed download must fail the sync"
+        );
+
+        let mut working = source(MockPackageSource::new());
+        working
+            .expect_fetch_deb()
+            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_package(100, 1).metadata) }));
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = working;
+        svc.deb_extractor = extractor;
+        svc.synchronize().await.unwrap();
+        assert!(
+            storage.find_package_by_asset_id(100).await.is_some(),
+            "deb release not retried after failed download"
+        );
+
+        let mut idle = source(MockPackageSource::new());
+        idle.expect_fetch_deb().never();
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        let mut svc = restart_service(&storage, repos);
+        svc.package_source = idle;
+        svc.deb_extractor = extractor;
+        svc.synchronize().await.unwrap();
+        assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_retry_apk_release_when_download_failed() {
+        let storage = create_test_storage().await;
+        let source = || {
+            let mut source = MockPackageSource::new();
+            source
+                .expect_stream_apk_releases_with_assets()
+                .returning(|_| {
+                    Box::pin(async {
+                        Ok(vec![crate::domain::entity::ApkReleaseWithAssets {
+                            release_id: 1,
+                            repo_owner: "owner".into(),
+                            repo_name: "repo".into(),
+                            assets: vec![create_test_apk_package(100, 1).asset],
+                        }])
+                    })
+                });
+            source
+        };
+
+        let mut failing = source();
+        failing
+            .expect_fetch_apk()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }));
+        let svc = apk_service(&storage, failing, MockApkMetadataExtractor::new());
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed download must fail the sync"
+        );
+
+        let mut working = source();
+        working
+            .expect_fetch_apk()
+            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_apk_package(100, 1).metadata) }));
+        apk_service(&storage, working, extractor)
+            .synchronize()
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(100)
+                .await
+                .unwrap()
+                .is_some(),
+            "apk release not retried after failed download"
+        );
+
+        let mut idle = source();
+        idle.expect_fetch_apk().never();
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        apk_service(&storage, idle, extractor)
+            .synchronize()
+            .await
+            .unwrap();
+        assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 1);
     }
 }

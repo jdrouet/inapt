@@ -142,10 +142,6 @@ where
             })
             .collect();
 
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Apk, &releases_to_mark)
-            .await?;
-
         let mut packages_to_insert = Vec::new();
         for release in unscanned_releases {
             tracing::info!(
@@ -160,6 +156,12 @@ where
                 }
             }
         }
+
+        // Mark only after every asset is fetched so a failed download is retried;
+        // it must still precede the insert (assets reference github_releases).
+        self.release_tracker
+            .mark_releases_scanned(prelude::ReleaseKind::Apk, &releases_to_mark)
+            .await?;
 
         if !packages_to_insert.is_empty() {
             self.apk_package_store
@@ -556,11 +558,6 @@ where
             })
             .collect();
 
-        // Mark releases as scanned first (required for foreign key constraint on packages)
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Deb, &releases_to_mark)
-            .await?;
-
         // Process all assets and collect packages
         let mut packages_to_insert = Vec::new();
         for release in unscanned_releases {
@@ -576,6 +573,12 @@ where
                 }
             }
         }
+
+        // Mark only after every asset is fetched so a failed download is retried;
+        // it must still precede the insert (assets reference github_releases).
+        self.release_tracker
+            .mark_releases_scanned(prelude::ReleaseKind::Deb, &releases_to_mark)
+            .await?;
 
         // Batch insert all packages
         if !packages_to_insert.is_empty() {
