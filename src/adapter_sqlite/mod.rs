@@ -1655,6 +1655,21 @@ mod tests {
             svc.synchronize().await.is_err(),
             "failed download must fail the sync"
         );
+        assert!(
+            !storage
+                .filter_scanned_releases(
+                    ReleaseKind::Deb,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap()
+                .contains(&1),
+            "deb release marked scanned after failed download"
+        );
 
         let mut working = source(MockPackageSource::new());
         working
@@ -1671,6 +1686,21 @@ mod tests {
         assert!(
             storage.find_package_by_asset_id(100).await.is_some(),
             "deb release not retried after failed download"
+        );
+        assert!(
+            storage
+                .filter_scanned_releases(
+                    ReleaseKind::Deb,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap()
+                .contains(&1),
+            "deb release not marked scanned after successful retry"
         );
 
         let mut idle = source(MockPackageSource::new());
@@ -1713,6 +1743,21 @@ mod tests {
             svc.synchronize().await.is_err(),
             "failed download must fail the sync"
         );
+        assert!(
+            !storage
+                .filter_scanned_releases(
+                    ReleaseKind::Apk,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap()
+                .contains(&1),
+            "apk release marked scanned after failed download"
+        );
 
         let mut working = source();
         working
@@ -1733,6 +1778,21 @@ mod tests {
                 .unwrap()
                 .is_some(),
             "apk release not retried after failed download"
+        );
+        assert!(
+            storage
+                .filter_scanned_releases(
+                    ReleaseKind::Apk,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap()
+                .contains(&1),
+            "apk release not marked scanned after successful retry"
         );
 
         let mut idle = source();
