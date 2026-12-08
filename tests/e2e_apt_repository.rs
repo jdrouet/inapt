@@ -161,13 +161,14 @@ fn walk_directory(path: &std::path::Path, prefix: &str) -> Result<Vec<(String, V
 }
 
 /// Create a test configuration for inapt
-fn create_test_config(inapt_port: u16) -> String {
+fn create_test_config(inapt_port: u16, repository: &str, github_extra: &str) -> String {
     format!(
         r#"[core]
-repositories = ["jdrouet/inapt"]
+repositories = ["{}"]
 
 [github]
 base_url = "https://api.github.com"
+{}
 
 [http_server]
 address = "0.0.0.0"
@@ -185,7 +186,7 @@ path = "/tmp/inapt.db"
 [worker]
 interval = 3600
 "#,
-        inapt_port
+        repository, github_extra, inapt_port
     )
 }
 
@@ -261,13 +262,15 @@ async fn start_inapt_container(
     docker: &Docker,
     network_name: &str,
     test_name: &str,
+    repository: &str,
+    github_extra: &str,
 ) -> Result<String> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
-    let config_content = create_test_config(3000);
+    let config_content = create_test_config(3000, repository, github_extra);
 
     // Create a temp directory for the config
     let temp_dir = tempfile::tempdir()?;
@@ -355,6 +358,7 @@ async fn run_apt_client_test(
     network_name: &str,
     inapt_hostname: &str,
     test_name: &str,
+    extra_checks: &str,
 ) -> Result<()> {
     let container_name = format!("inapt-e2e-client-{}", test_name);
 
@@ -407,9 +411,10 @@ apt-get update --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/in
 echo "Checking available packages from inapt..."
 apt-cache policy inapt || echo "inapt package check done"
 
+{}
 echo "=== APT client test completed ==="
 "#,
-        inapt_hostname
+        inapt_hostname, extra_checks
     );
 
     let config = ContainerCreateBody {
@@ -447,15 +452,14 @@ echo "=== APT client test completed ==="
         }),
     );
 
-    let mut exit_code = 0i64;
+    let mut exit_code: Option<i64> = None;
     while let Some(result) = wait_stream.next().await {
         match result {
-            Ok(response) => {
-                exit_code = response.status_code;
+            Ok(response) => exit_code = Some(response.status_code),
+            Err(bollard::errors::Error::DockerContainerWaitError { code, .. }) => {
+                exit_code = Some(code);
             }
-            Err(e) => {
-                eprintln!("Wait error: {}", e);
-            }
+            Err(e) => eprintln!("Wait error: {}", e),
         }
     }
 
@@ -493,11 +497,21 @@ echo "=== APT client test completed ==="
         )
         .await?;
 
-    if exit_code != 0 {
-        bail!("apt-get update failed with exit code {}", exit_code);
+    match exit_code {
+        Some(0) => {}
+        Some(code) => bail!("client script failed with exit code {}", code),
+        None => bail!("client script exit status unknown"),
     }
     if logs.contains("Conflicting distribution") {
         bail!("apt-get update reported a conflicting distribution");
+    }
+
+    let reached = format!("http://{}:3000 stable InRelease", inapt_hostname);
+    if !logs
+        .lines()
+        .any(|l| (l.starts_with("Get:") || l.starts_with("Hit:")) && l.contains(&reached))
+    {
+        bail!("apt-get update never reached the inapt server");
     }
 
     // Verify the logs contain expected output
@@ -575,7 +589,8 @@ async fn test_apt_get_update_against_inapt_repository() {
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let container_id = start_inapt_container(&docker, &net_id, test_name).await?;
+        let container_id =
+            start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
         inapt_container_id = Some(container_id.clone());
 
         // Give the server more time to sync from GitHub
@@ -583,7 +598,7 @@ async fn test_apt_get_update_against_inapt_repository() {
         tokio::time::sleep(Duration::from_secs(30)).await;
 
         // Run the APT client test
-        run_apt_client_test(&docker, &net_id, &server_hostname, test_name).await?;
+        run_apt_client_test(&docker, &net_id, &server_hostname, test_name, "").await?;
 
         Ok::<(), anyhow::Error>(())
     }
@@ -621,7 +636,8 @@ async fn test_apt_get_update_with_by_hash() {
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let container_id = start_inapt_container(&docker, &net_id, test_name).await?;
+        let container_id =
+            start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
         inapt_container_id = Some(container_id.clone());
 
         // Give the server time to sync
@@ -866,10 +882,14 @@ echo "=== By-hash verification test completed ==="
         }),
     );
 
-    let mut exit_code = 0i64;
+    let mut exit_code: Option<i64> = None;
     while let Some(result) = wait_stream.next().await {
-        if let Ok(response) = result {
-            exit_code = response.status_code;
+        match result {
+            Ok(response) => exit_code = Some(response.status_code),
+            Err(bollard::errors::Error::DockerContainerWaitError { code, .. }) => {
+                exit_code = Some(code);
+            }
+            Err(e) => eprintln!("Wait error: {}", e),
         }
     }
 
@@ -902,8 +922,10 @@ echo "=== By-hash verification test completed ==="
         )
         .await?;
 
-    if exit_code != 0 {
-        bail!("by-hash verification failed with exit code {}", exit_code);
+    match exit_code {
+        Some(0) => {}
+        Some(code) => bail!("client script failed with exit code {}", code),
+        None => bail!("client script exit status unknown"),
     }
 
     if !logs.contains("Acquire-By-Hash is enabled") {
@@ -911,4 +933,109 @@ echo "=== By-hash verification test completed ==="
     }
 
     Ok(())
+}
+
+/// Poll the container logs until `needle` appears, failing with the latest logs on timeout.
+async fn wait_for_log(docker: &Docker, container_id: &str, needle: &str) -> Result<()> {
+    let mut logs = String::new();
+    let poll = async {
+        loop {
+            let mut stream = docker.logs(
+                container_id,
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    ..Default::default()
+                }),
+            );
+            logs.clear();
+            while let Some(Ok(output)) = stream.next().await {
+                logs.push_str(&output.to_string());
+            }
+            if logs.contains(needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(90), poll)
+        .await
+        .is_err()
+    {
+        bail!(
+            "timed out waiting for {:?} in server logs:\n{}",
+            needle,
+            logs
+        );
+    }
+    Ok(())
+}
+
+/// Checks that the empty Release, its signatures and the empty Packages are served and consistent.
+fn empty_release_checks(inapt_hostname: &str) -> String {
+    format!(
+        r#"B=http://{}:3000/dists/stable
+H=/usr/lib/apt/apt-helper
+$H download-file $B/Release /tmp/Release
+$H download-file $B/Release.gpg /tmp/Release.gpg
+$H download-file $B/InRelease /tmp/InRelease
+$H download-file $B/main/binary-amd64/Packages /tmp/Packages
+sed -e '/^-----/d' -e '/^=/d' -e '/^[A-Za-z-]*: /d' -e '/^$/d' /etc/apt/keyrings/inapt.asc | base64 -d > /tmp/inapt.gpg
+gpgv --keyring /tmp/inapt.gpg /tmp/Release.gpg /tmp/Release
+gpgv --keyring /tmp/inapt.gpg --output /tmp/InRelease.payload /tmp/InRelease
+# gpgv appends one newline to the clearsigned payload
+head -c -1 /tmp/InRelease.payload | cmp - /tmp/Release
+LINE=$(sed -n '/^SHA256:/,$p' /tmp/Release | grep ' main/binary-amd64/Packages$')
+[ "$(echo $LINE | cut -d' ' -f1)" = "$(sha256sum /tmp/Packages | cut -d' ' -f1)" ]
+[ "$(echo $LINE | cut -d' ' -f2)" = "$(stat -c %s /tmp/Packages)" ]
+echo "AC2 checks passed"
+"#,
+        inapt_hostname
+    )
+}
+
+#[tokio::test]
+async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
+    let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
+    let test_name = "fresh-failing";
+
+    let mut inapt_container_id: Option<String> = None;
+    let mut network_id: Option<String> = None;
+
+    let result = async {
+        build_inapt_image(&docker).await?;
+        pull_image(&docker, DEBIAN_IMAGE).await?;
+
+        let net_id = setup_network(&docker, test_name).await?;
+        network_id = Some(net_id.clone());
+
+        let server_hostname = format!("inapt-e2e-server-{}", test_name);
+        let container_id = start_inapt_container(
+            &docker,
+            &net_id,
+            test_name,
+            "does-not/exist",
+            "timeout = 10\nmax_retry = 0",
+        )
+        .await?;
+        inapt_container_id = Some(container_id.clone());
+
+        wait_for_log(&docker, &container_id, "apt synchro failed").await?;
+
+        let checks = empty_release_checks(&server_hostname);
+        run_apt_client_test(&docker, &net_id, &server_hostname, test_name, &checks).await?;
+
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    cleanup(
+        &docker,
+        inapt_container_id.as_deref(),
+        network_id.as_deref(),
+        test_name,
+    )
+    .await;
+
+    result.expect("E2E fresh-install test failed");
 }

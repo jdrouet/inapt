@@ -484,4 +484,109 @@ mod tests {
         let addr = serve(&storage).await;
         assert_translation_by_hash(addr, "after reopen").await;
     }
+
+    fn failing_source() -> MockPackageSource {
+        let mut mock = MockPackageSource::new();
+        mock.expect_clone().returning(failing_source);
+        mock.expect_stream_releases_with_assets()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("repository not found")) }));
+        mock
+    }
+
+    async fn assert_empty_release_is_consistent(addr: std::net::SocketAddr, phase: &str) -> String {
+        let response = reqwest::get(format!("http://{addr}/dists/stable/Release"))
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{phase}: Release status");
+        let release = response.text().await.unwrap();
+
+        let entries: Vec<(String, usize, String)> = release
+            .split_once("SHA256:\n")
+            .map(|(_, section)| section)
+            .unwrap_or_default()
+            .lines()
+            .take_while(|line| line.starts_with(' '))
+            .map(|line| {
+                let mut parts = line.split_whitespace();
+                let hash = parts.next().unwrap().to_string();
+                let size = parts.next().unwrap().parse().unwrap();
+                (parts.next().unwrap().to_string(), size, hash)
+            })
+            .collect();
+        let paths: Vec<&str> = entries.iter().map(|(path, _, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "main/binary-amd64/Packages",
+                "main/binary-amd64/Packages.gz",
+                "main/i18n/Translation-en",
+                "main/i18n/Translation-en.gz",
+            ],
+            "{phase}: listed indexes"
+        );
+
+        for (path, size, hash) in &entries {
+            let response = reqwest::get(format!("http://{addr}/dists/stable/{path}"))
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{phase}: {path} status");
+            let body = response.bytes().await.unwrap();
+            assert_eq!(body.len(), *size, "{phase}: {path} size");
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(&body)),
+                *hash,
+                "{phase}: {path} hash"
+            );
+
+            if path.contains("binary-amd64/") {
+                let response = reqwest::get(format!(
+                    "http://{addr}/dists/stable/main/binary-amd64/by-hash/SHA256/{hash}"
+                ))
+                .await
+                .unwrap();
+                assert_eq!(
+                    response.status().as_u16(),
+                    200,
+                    "{phase}: by-hash {path} status"
+                );
+                assert_eq!(
+                    response.bytes().await.unwrap(),
+                    body,
+                    "{phase}: by-hash {path} bytes"
+                );
+            }
+        }
+
+        assert_translation_by_hash(addr, phase).await;
+        release
+    }
+
+    #[tokio::test]
+    async fn should_serve_consistent_empty_release_on_fresh_install_when_every_repository_fails() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        let first_release = {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            let mut sync = service(&storage);
+            sync.config = Arc::new(Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec!["does-not/exist".to_string()],
+            });
+            sync.package_source = failing_source();
+            assert!(sync.synchronize().await.is_err());
+
+            let addr = serve(&storage).await;
+            assert_empty_release_is_consistent(addr, "fresh install").await
+        };
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let addr = serve(&storage).await;
+        let reopened_release = assert_empty_release_is_consistent(addr, "after reopen").await;
+        assert_eq!(reopened_release, first_release);
+    }
 }
