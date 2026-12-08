@@ -49,6 +49,10 @@ where
             get(by_hash::handler::<AR, APK, HC>),
         )
         .route(
+            "/dists/stable/main/i18n/by-hash/SHA256/{hash}",
+            get(by_hash::translation_handler::<AR, APK, HC>),
+        )
+        .route(
             "/pool/main/{p}/{pkg}/{file}",
             get(pool_redirect::handler::<AR, APK, HC>),
         )

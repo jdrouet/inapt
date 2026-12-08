@@ -405,6 +405,27 @@ where
         Ok(None)
     }
 
+    async fn find_translation_by_hash(
+        &self,
+        hash: &str,
+    ) -> anyhow::Result<Option<prelude::TranslationHashMatch>> {
+        let Some(received) = self.release_storage.find_latest_release().await else {
+            return Ok(None);
+        };
+        // Release lists Translation only when there are architectures.
+        if received.architectures.is_empty() {
+            return Ok(None);
+        }
+        let translation = &received.translation;
+        if translation.plain_sha256 == hash {
+            return Ok(Some(prelude::TranslationHashMatch { compressed: false }));
+        }
+        if translation.compressed_sha256 == hash {
+            return Ok(Some(prelude::TranslationHashMatch { compressed: true }));
+        }
+        Ok(None)
+    }
+
     async fn translation_file(&self) -> anyhow::Result<String> {
         let Some(received) = self.release_storage.find_latest_release().await else {
             return Ok(String::new());
@@ -1916,6 +1937,102 @@ SHA256:
         let hash_match = result.unwrap().unwrap();
         assert_eq!(hash_match.architecture, "amd64");
         assert!(!hash_match.compressed);
+    }
+
+    #[tokio::test]
+    async fn should_find_translation_by_hash_when_release_lists_translation() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["testrepo".to_string()],
+        });
+        let arch_meta = crate::domain::entity::ArchitectureMetadata {
+            name: "amd64".to_string(),
+            plain_md5: "plainmd5".to_string(),
+            plain_sha256: "plainsha256".to_string(),
+            plain_size: 100,
+            compressed_md5: "compressedmd5".to_string(),
+            compressed_sha256: "compressedsha256".to_string(),
+            compressed_size: 50,
+            packages: vec![],
+        };
+        let release_meta = crate::domain::entity::ReleaseMetadata {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            date: chrono::Utc::now(),
+            architectures: vec![arch_meta],
+            components: vec!["main".to_string()],
+            description: "Test repo".into(),
+            translation: crate::domain::entity::TranslationMetadata {
+                plain_sha256: "trplain".into(),
+                compressed_sha256: "trgz".into(),
+                ..Default::default()
+            },
+        };
+
+        async fn lookup(
+            config: &Arc<Config>,
+            release: &crate::domain::entity::ReleaseMetadata,
+            hash: &str,
+        ) -> Option<bool> {
+            let release = release.clone();
+            let mut mock_release_store = MockReleaseStore::new();
+            mock_release_store
+                .expect_find_latest_release()
+                .returning(move || {
+                    let release = release.clone();
+                    Box::pin(async move { Some(release) })
+                });
+            let service = AptRepositoryService {
+                config: config.clone(),
+                clock: PhantomData::<UniqueClock>,
+                package_source: MockPackageSource::new(),
+                release_storage: mock_release_store,
+                deb_extractor: MockDebMetadataExtractor::new(),
+                pgp_cipher: MockPGPCipher::new(),
+                release_tracker: MockReleaseTracker::new(),
+                package_store: MockPackageStore::new(),
+            };
+            crate::domain::prelude::AptRepositoryReader::find_translation_by_hash(&service, hash)
+                .await
+                .unwrap()
+                .map(|found| found.compressed)
+        }
+
+        assert_eq!(
+            lookup(&config, &release_meta, "trplain").await,
+            Some(false),
+            "plain Translation-en hash"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "trgz").await,
+            Some(true),
+            "Translation-en.gz hash"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "compressedsha256").await,
+            None,
+            "Packages hash must not match Translation"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "unknown").await,
+            None,
+            "unknown hash"
+        );
+        let mut no_architectures = release_meta.clone();
+        no_architectures.architectures.clear();
+        assert_eq!(
+            lookup(&config, &no_architectures, "trplain").await,
+            None,
+            "Translation not listed in Release when there are no architectures"
+        );
     }
 
     #[tokio::test]
