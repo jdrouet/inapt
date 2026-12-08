@@ -63,7 +63,7 @@ where
 {
     let data = handler(State(state), Path(arch)).await?;
     let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write(data.as_bytes()).map_err(|err| {
+    encoder.write_all(data.as_bytes()).map_err(|err| {
         tracing::error!(error = ?err, "unable to compress response");
         super::ApiError::internal("unable to compress response")
     })?;

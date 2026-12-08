@@ -65,6 +65,7 @@ const SQL_SELECT_DEB_ASSET_BY_ID: &str = r#"
     FROM deb_assets WHERE id = ?
 "#;
 
+// The id order makes the highest asset id win a duplicate name+version, like the reload query.
 const SQL_SELECT_ALL_DEB_ASSETS: &str = r#"
     SELECT id, release_id, repo_owner, repo_name, filename, url, size, sha256,
            pkg_name, pkg_version, pkg_section, pkg_priority, pkg_architecture,

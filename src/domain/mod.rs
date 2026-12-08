@@ -740,14 +740,14 @@ impl ArchitectureMetadataBuilder {
             if index > 0 {
                 plain_sha256_hasher.update(b"\n");
                 plain_md5_hasher.update(b"\n");
-                let _ = gz_encoder.write(b"\n")?;
+                gz_encoder.write_all(b"\n")?;
                 plain_size += 1;
             }
             let display = package.serialize().to_string();
             plain_size += display.len() as u64;
             plain_sha256_hasher.update(display.as_bytes());
             plain_md5_hasher.update(display.as_bytes());
-            let _ = gz_encoder.write(display.as_bytes())?;
+            gz_encoder.write_all(display.as_bytes())?;
             packages.push(package);
         }
 
@@ -2851,5 +2851,70 @@ SHA256:
         let result =
             crate::domain::prelude::PackageSource::fetch_apk(&mock_package_source, &asset).await;
         assert!(result.is_ok());
+    }
+
+    fn noisy_package(name: &str, seed: u64) -> Package {
+        let mut state = seed;
+        let mut noise = String::new();
+        while noise.len() < 1_000_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            noise.push_str(&format!("{state:016x}"));
+        }
+        Package {
+            metadata: PackageMetadata {
+                control: PackageControl {
+                    package: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    section: None,
+                    priority: "optional".to_string(),
+                    architecture: "amd64".to_string(),
+                    maintainer: "Tester <test@example.com>".to_string(),
+                    description: vec![noise],
+                    others: HashMap::new(),
+                },
+                file: FileMetadata {
+                    size: 1,
+                    sha256: "deadbeef".to_string(),
+                },
+            },
+            asset: DebAsset {
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                release_id: 1,
+                asset_id: seed,
+                filename: format!("{name}_1.0.0_amd64.deb"),
+                url: "https://example.com/pkg.deb".to_string(),
+                size: 1,
+                sha256: None,
+            },
+        }
+    }
+
+    #[test]
+    fn should_hash_the_whole_packages_text_when_compressing_large_input() {
+        use std::io::Write;
+
+        let mut builder = ArchitectureMetadataBuilder::default();
+        for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            builder.insert(noisy_package(name, index as u64 + 1));
+        }
+        let metadata = builder.build("amd64".to_string()).unwrap();
+
+        let text = metadata
+            .packages
+            .iter()
+            .map(|package| package.serialize().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        let expected = encoder.finish().unwrap();
+
+        assert_eq!(
+            metadata.compressed_sha256,
+            hex::encode(sha2::Sha256::digest(&expected))
+        );
     }
 }
