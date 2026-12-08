@@ -4,6 +4,8 @@ A minimal Debian/Ubuntu APT repository proxy written in Rust. It exposes a valid
 
 ## Features
 
+See [docs/api.md](docs/api.md) for the full HTTP API reference.
+
 - **Full APT Repository Structure**: Exposes standard Debian repository endpoints:
   - `dists/<suite>/Release` - Repository metadata
   - `dists/<suite>/InRelease` - Signed repository metadata
