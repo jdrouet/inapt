@@ -1,9 +1,9 @@
 [advisories]
 ignore = [
-    # instant is unmaintained, but it's used by reqwest-retry -> wasm-timer -> parking_log -> instant
-    # meaning that it's only when compiled in wasm, which is not the case for inapt
-    "RUSTSEC-2024-0384",
-    # rsa has a known vulnerability but no fixed upgrade yet.
-    # Ignoring until there is a fix.
-    "RUSTSEC-2023-0071"
+    # rsa 0.9.10 (Marvin attack) is pulled in by sequoia-openpgp, fixed in rsa >= 0.10.0.
+    # Ignoring until sequoia-openpgp moves to rsa 0.10; inapt's own rsa is already 0.10.
+    "RUSTSEC-2023-0071",
+    # crypto-bigint 0.5.5 (timing variability) is pulled in by sequoia-openpgp 2.6.0, fixed in >= 0.7.6.
+    # Ignoring until a sequoia-openpgp release drops both the cx448 and elliptic-curve 0.13 paths.
+    "RUSTSEC-2026-0387"
 ]
