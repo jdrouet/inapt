@@ -762,8 +762,28 @@ else
     echo "No SHA256 hashes found in Release file (repository might be empty)"
 fi
 
+TRANSLATION_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en$" | head -1 | awk '{{print $1}}')
+if [ -n "$TRANSLATION_HASH" ]; then
+    echo "Found Translation-en hash: $TRANSLATION_HASH"
+    TRANSLATION_URL="http://{}:3000/dists/stable/main/i18n/by-hash/SHA256/$TRANSLATION_HASH"
+    HTTP_CODE=$(curl -s -o /tmp/translation-en -w "%{{http_code}}" "$TRANSLATION_URL")
+    if [ "$HTTP_CODE" != "200" ]; then
+        echo "FAILURE: Translation-en by-hash endpoint returned $HTTP_CODE"
+        exit 1
+    fi
+    ACTUAL_HASH=$(sha256sum /tmp/translation-en | awk '{{print $1}}')
+    if [ "$ACTUAL_HASH" != "$TRANSLATION_HASH" ]; then
+        echo "FAILURE: Translation-en by-hash body hashes to $ACTUAL_HASH, Release lists $TRANSLATION_HASH"
+        exit 1
+    fi
+    echo "SUCCESS: Translation-en by-hash endpoint returned matching content!"
+else
+    echo "No Translation-en entry found in Release file (repository might be empty)"
+fi
+
 echo "=== By-hash verification test completed ==="
 "#,
+        inapt_hostname,
         inapt_hostname,
         inapt_hostname,
         inapt_hostname,

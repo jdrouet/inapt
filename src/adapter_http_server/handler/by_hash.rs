@@ -2,7 +2,7 @@ use std::io::Write;
 
 use axum::extract::{Path, State};
 use axum::http::header;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use flate2::write::GzEncoder;
 
 use crate::adapter_http_server::handler::ApiError;
@@ -71,15 +71,59 @@ where
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct TranslationByHashParams {
+    hash: String,
+}
+
+pub async fn translation_handler<AR, APK, HC>(
+    State(state): State<ServerState<AR, APK, HC>>,
+    Path(params): Path<TranslationByHashParams>,
+) -> Result<Response, ApiError>
+where
+    AR: crate::domain::prelude::AptRepositoryReader + Clone,
+    APK: crate::domain::prelude::ApkRepositoryReader + Clone,
+    HC: HealthCheck + Clone,
+{
+    let Some(hash_match) = state
+        .apt_repository
+        .find_translation_by_hash(&params.hash)
+        .await
+        .map_err(|err| {
+            tracing::error!(error = ?err, "unable to find translation by hash");
+            ApiError::internal("unable to find translation by hash")
+        })?
+    else {
+        return Err(ApiError::not_found("hash not found"));
+    };
+
+    let name = if hash_match.compressed {
+        "Translation-en.gz"
+    } else {
+        "Translation-en"
+    };
+    super::translation::handler(State(state), Path(name.to_string())).await
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::marker::PhantomData;
+    use std::sync::Arc;
+
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
+    use sha2::Digest;
 
     use crate::adapter_http_server::{HealthCheck, ServerState};
+    use crate::adapter_sqlite::SqliteStorage;
+    use crate::domain::entity::{DebAsset, FileMetadata, Package, PackageControl, PackageMetadata};
     use crate::domain::prelude::{
-        ArchitectureHashMatch, MockApkRepositoryService, MockAptRepositoryService,
+        AptRepositoryWriter, ArchitectureHashMatch, MockApkRepositoryService,
+        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, PGPCipher,
+        PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseTracker,
     };
+    use crate::domain::{AptRepositoryService, Config};
 
     use super::ByHashParams;
 
@@ -235,5 +279,209 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[derive(Clone)]
+    struct NoPgp;
+
+    impl PGPCipher for NoPgp {
+        fn sign(&self, _data: &str) -> anyhow::Result<String> {
+            unreachable!("Release and by-hash requests are not signed")
+        }
+
+        fn sign_cleartext(&self, _data: &str) -> anyhow::Result<String> {
+            unreachable!("Release and by-hash requests are not signed")
+        }
+    }
+
+    // Mocks inside ServerState are cloned per request, so each clone must be clonable too.
+    fn mock_source() -> MockPackageSource {
+        let mut mock = MockPackageSource::new();
+        mock.expect_clone().returning(mock_source);
+        mock
+    }
+
+    fn mock_extractor() -> MockDebMetadataExtractor {
+        let mut mock = MockDebMetadataExtractor::new();
+        mock.expect_clone().returning(mock_extractor);
+        mock
+    }
+
+    fn mock_apk() -> MockApkRepositoryService {
+        let mut mock = MockApkRepositoryService::new();
+        mock.expect_clone().returning(mock_apk);
+        mock
+    }
+
+    fn package(asset_id: u64, name: &str, arch: &str, description: &[&str]) -> Package {
+        Package {
+            metadata: PackageMetadata {
+                control: PackageControl {
+                    package: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    section: Some("utils".to_string()),
+                    priority: "optional".to_string(),
+                    architecture: arch.to_string(),
+                    maintainer: "Test <test@example.com>".to_string(),
+                    description: description.iter().map(|line| line.to_string()).collect(),
+                    others: HashMap::new(),
+                },
+                file: FileMetadata {
+                    size: 1024,
+                    sha256: format!("sha-{asset_id}"),
+                },
+            },
+            asset: DebAsset {
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                release_id: 1,
+                asset_id,
+                filename: format!("{name}_1.0.0_{arch}.deb"),
+                url: "https://example.com/test.deb".to_string(),
+                size: 1024,
+                sha256: None,
+            },
+        }
+    }
+
+    fn service(
+        storage: &SqliteStorage,
+    ) -> AptRepositoryService<
+        chrono::Utc,
+        MockPackageSource,
+        SqliteStorage,
+        MockDebMetadataExtractor,
+        NoPgp,
+        SqliteStorage,
+        SqliteStorage,
+    > {
+        AptRepositoryService {
+            config: Arc::new(Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec![],
+            }),
+            clock: PhantomData,
+            package_source: mock_source(),
+            release_storage: storage.clone(),
+            deb_extractor: mock_extractor(),
+            pgp_cipher: NoPgp,
+            release_tracker: storage.clone(),
+            package_store: storage.clone(),
+        }
+    }
+
+    async fn serve(storage: &SqliteStorage) -> std::net::SocketAddr {
+        let app = crate::adapter_http_server::handler::build().with_state(ServerState {
+            apt_repository: service(storage),
+            apk_repository: mock_apk(),
+            health_checker: storage.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+            listener, app,
+        )));
+        addr
+    }
+
+    async fn assert_translation_by_hash(addr: std::net::SocketAddr, phase: &str) {
+        let release = reqwest::get(format!("http://{addr}/dists/stable/Release"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let sha256_section = release
+            .split_once("SHA256:\n")
+            .map(|(_, section)| section)
+            .unwrap_or_default();
+        let hash_of = |suffix: &str, label: &str| {
+            sha256_section
+                .lines()
+                .take_while(|line| line.starts_with(' '))
+                .find(|line| line.ends_with(suffix))
+                .and_then(|line| line.split_whitespace().next())
+                .unwrap_or_else(|| panic!("{phase}: Release lists {label} SHA256"))
+                .to_string()
+        };
+        let named = [
+            (
+                "Translation-en",
+                hash_of(" main/i18n/Translation-en", "Translation-en"),
+            ),
+            (
+                "Translation-en.gz",
+                hash_of(" main/i18n/Translation-en.gz", "Translation-en.gz"),
+            ),
+        ];
+
+        for (name, hash) in named {
+            let response = reqwest::get(format!(
+                "http://{addr}/dists/stable/main/i18n/by-hash/SHA256/{hash}"
+            ))
+            .await
+            .unwrap();
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "{phase}: by-hash {name} status"
+            );
+            let body = response.bytes().await.unwrap();
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(&body)),
+                hash,
+                "{phase}: by-hash {name} bytes must hash to the Release value"
+            );
+        }
+
+        let unknown = reqwest::get(format!(
+            "http://{addr}/dists/stable/main/i18n/by-hash/SHA256/{}",
+            "0".repeat(64)
+        ))
+        .await
+        .unwrap();
+        assert_eq!(unknown.status().as_u16(), 404, "{phase}: unknown hash");
+    }
+
+    #[tokio::test]
+    async fn should_serve_translation_by_hash_matching_release_when_storage_reopened() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .mark_releases_scanned(
+                    ReleaseKind::Deb,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap();
+            let alpha = ["Alpha tool", "Long alpha line"];
+            storage
+                .insert_packages(&[
+                    package(1, "alpha", "amd64", &alpha),
+                    package(2, "alpha", "arm64", &alpha),
+                    package(3, "zeta", "amd64", &["Zeta tool"]),
+                ])
+                .await
+                .unwrap();
+            service(&storage).synchronize().await.unwrap();
+
+            let addr = serve(&storage).await;
+            assert_translation_by_hash(addr, "before reopen").await;
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let addr = serve(&storage).await;
+        assert_translation_by_hash(addr, "after reopen").await;
     }
 }
