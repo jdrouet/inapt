@@ -176,6 +176,9 @@ port = {}
 [pgp_cipher]
 private_key_path = "/app/private-key.pem"
 
+[rsa_signer]
+private_key_path = "/app/rsa-private-key.pem"
+
 [sqlite]
 path = "/tmp/inapt.db"
 
@@ -262,6 +265,7 @@ async fn start_inapt_container(
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
+    let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
     let config_content = create_test_config(3000);
 
@@ -293,6 +297,10 @@ async fn start_inapt_container(
             format!(
                 "{}:/app/public-key.pem:ro",
                 public_key_path.to_string_lossy()
+            ),
+            format!(
+                "{}:/app/rsa-private-key.pem:ro",
+                rsa_private_key_path.to_string_lossy()
             ),
         ]),
         network_mode: Some(network_name.to_string()),
