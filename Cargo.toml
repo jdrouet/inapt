@@ -72,7 +72,7 @@ e2e-docker = []
 
 [dev-dependencies]
 anyhow = "1.0"
-bollard = "0.21"
+bollard = "0.22"
 bytes = "1"
 mockall = "0.15"
 similar-asserts = "2.0"
