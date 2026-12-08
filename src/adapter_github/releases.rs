@@ -150,7 +150,10 @@ mod tests {
     }
 
     async fn first_page_ok_then_rate_limited(uri: Uri) -> (StatusCode, &'static str) {
-        if uri.query().is_some_and(|q| q.ends_with("&page=1")) {
+        if uri
+            .query()
+            .is_some_and(|q| q.split('&').any(|p| p == "page=1"))
+        {
             (
                 StatusCode::OK,
                 r#"[{"id":1,"draft":false,"prerelease":false,"assets":[]}]"#,
