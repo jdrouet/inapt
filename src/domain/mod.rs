@@ -585,7 +585,7 @@ where
             }
         }
 
-        // Every repo failed means nothing new was stored, so the cached release stays.
+        // A failed repo stores no packages, so when every repo fails the published release is still current.
         let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
         if !all_failed {
             // Rebuild release metadata from all stored packages
@@ -1257,7 +1257,7 @@ SHA256:
             .times(1)
             .returning(|_| Box::pin(async {}));
 
-        let mut service = AptRepositoryService {
+        let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
             package_source: mock_package_source,
@@ -1269,7 +1269,6 @@ SHA256:
         };
         let result = AptRepositoryWriter::synchronize(&service).await;
         assert!(result.is_err());
-        service.release_storage.checkpoint();
     }
 
     // AptRepositoryReader tests
