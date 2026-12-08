@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context as _;
 use flate2::{Compression, write::GzEncoder};
 
 // md-5 and sha2 are on different digest versions, so each Digest trait must be
@@ -96,7 +97,8 @@ where
         let releases = self
             .package_source
             .stream_apk_releases_with_assets(repo)
-            .await?;
+            .await
+            .with_context(|| format!("repository {repo}"))?;
 
         if releases.is_empty() {
             return Ok(());
@@ -484,7 +486,8 @@ where
         let releases = self
             .package_source
             .stream_releases_with_assets(repo)
-            .await?;
+            .await
+            .with_context(|| format!("repository {repo}"))?;
 
         if releases.is_empty() {
             return Ok(());
