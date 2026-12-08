@@ -13,7 +13,13 @@ impl super::Client {
             .open(file.path())
             .await?;
 
-        let mut byte_stream = self.inner.get(url).send().await?.bytes_stream();
+        let mut byte_stream = self
+            .inner
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes_stream();
         tracing::info!("downloading file");
         while let Some(item) = byte_stream.next().await {
             tokio::io::copy(&mut item?.as_ref(), &mut tmp_file).await?;
@@ -200,6 +206,46 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    async fn unavailable() -> (StatusCode, &'static str) {
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    }
+
+    #[tokio::test]
+    async fn should_fail_when_asset_download_returns_error_status() {
+        use crate::domain::entity::{ApkAsset, DebAsset};
+
+        let client = client_for(Router::new().fallback(unavailable)).await;
+        let url = format!("{}/asset", client.base_url);
+        let deb = DebAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 1,
+            filename: "a.deb".into(),
+            url: url.clone(),
+            size: 1,
+            sha256: None,
+        };
+        let apk = ApkAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 2,
+            filename: "a.apk".into(),
+            url,
+            size: 1,
+            sha256: None,
+        };
+        assert!(
+            client.fetch_deb(&deb).await.is_err(),
+            "deb download saved an HTTP error response as the asset"
+        );
+        assert!(
+            client.fetch_apk(&apk).await.is_err(),
+            "apk download saved an HTTP error response as the asset"
         );
     }
 }
