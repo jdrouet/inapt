@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.6](https://github.com/jdrouet/inapt/compare/v0.3.5...v0.3.6) - 2026-12-08
+
+### Added
+
+- *(worker)* trigger synchronization on SIGHUP ([#137](https://github.com/jdrouet/inapt/pull/137))
+
+### Fixed
+
+- *(apt)* serve an empty release when the first sync fails for every repository ([#204](https://github.com/jdrouet/inapt/pull/204))
+- *(deps)* update dependencies with known security advisories ([#199](https://github.com/jdrouet/inapt/pull/199))
+- *(sync)* skip release assets whose download returns 404 or 410 ([#194](https://github.com/jdrouet/inapt/pull/194))
+- *(apt)* default suite to "stable" to match the served dist ([#192](https://github.com/jdrouet/inapt/pull/192))
+- *(sync)* retry releases whose asset download failed ([#188](https://github.com/jdrouet/inapt/pull/188))
+- *(apt)* serve Translation-en files by hash ([#182](https://github.com/jdrouet/inapt/pull/182))
+- *(sqlite)* serve Packages matching Release hashes after a restart ([#180](https://github.com/jdrouet/inapt/pull/180))
+- *(worker)* cap the retry delay after failed syncs at the sync interval ([#177](https://github.com/jdrouet/inapt/pull/177))
+- *(github)* report release listing errors instead of an empty repository ([#173](https://github.com/jdrouet/inapt/pull/173))
+- *(apt)* keep the release index available when a repository fails to sync ([#167](https://github.com/jdrouet/inapt/pull/167))
+- *(apk)* use the control-stream checksum in APKINDEX and serve apk filenames ([#148](https://github.com/jdrouet/inapt/pull/148))
+- *(apk)* sign APKINDEX in the format apk-tools verifies ([#147](https://github.com/jdrouet/inapt/pull/147))
+- *(sync)* track scanned releases per package format ([#144](https://github.com/jdrouet/inapt/pull/144))
+- remove redundant reference in genrsakey print ([#112](https://github.com/jdrouet/inapt/pull/112))
+
+### Other
+
+- *(deps)* Bump bollard from 0.21.1 to 0.22.0 ([#203](https://github.com/jdrouet/inapt/pull/203))
+- record existing architectural decisions as ADRs ([#213](https://github.com/jdrouet/inapt/pull/213))
+- add HTTP API reference ([#209](https://github.com/jdrouet/inapt/pull/209))
+- add project glossary in CONTEXT.md ([#207](https://github.com/jdrouet/inapt/pull/207))
+- *(deps)* Bump base64 from 0.22.1 to 0.23.1 ([#149](https://github.com/jdrouet/inapt/pull/149))
+- *(deps)* Bump anyhow from 1.0.104 to 1.0.105 ([#153](https://github.com/jdrouet/inapt/pull/153))
+- *(apt)* add rsa_signer config to the e2e test ([#184](https://github.com/jdrouet/inapt/pull/184))
+- *(deps)* upgrade rsa to 0.10 and sha2 to 0.11 ([#146](https://github.com/jdrouet/inapt/pull/146))
+- *(deps)* refresh lockfile with cargo update ([#145](https://github.com/jdrouet/inapt/pull/145))
+- *(deps)* bump opentelemetry crates to 0.33 and tracing-opentelemetry to 0.34 ([#143](https://github.com/jdrouet/inapt/pull/143))
+- *(deps)* Bump zstd from 0.13.3 to 0.14.4 ([#140](https://github.com/jdrouet/inapt/pull/140))
+- *(deps)* Bump reqwest from 0.13.4 to 0.13.5 ([#139](https://github.com/jdrouet/inapt/pull/139))
+- *(deps)* Bump toml from 1.1.4+spec-1.1.0 to 1.1.6+spec-1.1.0 ([#138](https://github.com/jdrouet/inapt/pull/138))
+- *(deps)* Bump async-trait from 0.1.91 to 0.1.92 ([#132](https://github.com/jdrouet/inapt/pull/132))
+- *(deps)* Bump futures from 0.3.33 to 0.3.34 ([#133](https://github.com/jdrouet/inapt/pull/133))
+- *(deps)* Bump bollard from 0.21.0 to 0.21.1 ([#134](https://github.com/jdrouet/inapt/pull/134))
+- *(deps)* Bump flate2 from 1.1.9 to 1.1.10 ([#135](https://github.com/jdrouet/inapt/pull/135))
+- *(deps)* Bump tower-http from 0.7.0 to 0.7.1 ([#136](https://github.com/jdrouet/inapt/pull/136))
+- *(deps)* Bump sequoia-openpgp from 2.4.0 to 2.4.1 ([#131](https://github.com/jdrouet/inapt/pull/131))
+- *(deps)* Bump anyhow from 1.0.103 to 1.0.104 ([#130](https://github.com/jdrouet/inapt/pull/130))
+- *(deps)* Bump thiserror from 2.0.18 to 2.0.20 ([#129](https://github.com/jdrouet/inapt/pull/129))
+- *(deps)* Bump serde_json from 1.0.150 to 1.0.151 ([#128](https://github.com/jdrouet/inapt/pull/128))
+- *(deps)* Bump serde from 1.0.228 to 1.0.229 ([#127](https://github.com/jdrouet/inapt/pull/127))
+- allow the security audit to be run on demand ([#125](https://github.com/jdrouet/inapt/pull/125))
+- forbid AI attribution in commits and pull requests ([#124](https://github.com/jdrouet/inapt/pull/124))
+- grant checks:write to the security audit job ([#123](https://github.com/jdrouet/inapt/pull/123))
+- *(deps)* Bump async-trait from 0.1.89 to 0.1.91 ([#121](https://github.com/jdrouet/inapt/pull/121))
+- *(deps)* Bump http from 1.4.2 to 1.5.0 ([#120](https://github.com/jdrouet/inapt/pull/120))
+- *(deps)* Bump tokio from 1.52.3 to 1.53.1 ([#119](https://github.com/jdrouet/inapt/pull/119))
+- *(deps)* Bump futures from 0.3.32 to 0.3.33 ([#118](https://github.com/jdrouet/inapt/pull/118))
+- *(deps)* Bump toml from 1.1.2+spec-1.1.0 to 1.1.4+spec-1.1.0 ([#117](https://github.com/jdrouet/inapt/pull/117))
+- *(deps)* Bump actions/cache from 5 to 6 ([#111](https://github.com/jdrouet/inapt/pull/111))
+- *(deps)* Bump codecov/codecov-action from 5 to 7 ([#110](https://github.com/jdrouet/inapt/pull/110))
+- *(deps)* Bump actions/checkout from 6 to 7 ([#109](https://github.com/jdrouet/inapt/pull/109))
+- *(deps)* drop rand in favour of rsa::rand_core::OsRng ([#114](https://github.com/jdrouet/inapt/pull/114))
+- run testing on every pull request ([#116](https://github.com/jdrouet/inapt/pull/116))
+- *(deps)* Bump md-5 from 0.10.6 to 0.11.0 ([#115](https://github.com/jdrouet/inapt/pull/115))
+- *(deps)* Bump reqwest-tracing from 0.6.0 to 0.7.1 ([#106](https://github.com/jdrouet/inapt/pull/106))
+- *(deps)* Bump sqlx from 0.8.6 to 0.9.0 ([#108](https://github.com/jdrouet/inapt/pull/108))
+
 ## [0.3.5](https://github.com/jdrouet/inapt/compare/v0.3.4...v0.3.5) - 2026-07-09
 
 ### Fixed
