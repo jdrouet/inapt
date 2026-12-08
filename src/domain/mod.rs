@@ -81,7 +81,16 @@ where
             tracing::debug!("apk package already known, using cached value");
             return Ok(Some(package));
         }
-        let apk_file = self.package_source.fetch_apk(&asset).await?;
+        let Some(apk_file) = self.package_source.fetch_apk(&asset).await? else {
+            tracing::warn!(
+                repo.owner = %asset.repo_owner,
+                repo.name = %asset.repo_name,
+                release_id = asset.release_id,
+                asset = %asset.filename,
+                "asset is gone, skipping it"
+            );
+            return Ok(None);
+        };
         match self.apk_extractor.extract_metadata(apk_file.path()).await {
             Ok(metadata) => Ok(Some(entity::ApkPackage { metadata, asset })),
             Err(err) => {
@@ -493,7 +502,16 @@ where
             tracing::debug!("package already known, using cached value");
             return Ok(Some(package));
         }
-        let deb_file = self.package_source.fetch_deb(&asset).await?;
+        let Some(deb_file) = self.package_source.fetch_deb(&asset).await? else {
+            tracing::warn!(
+                repo.owner = %asset.repo_owner,
+                repo.name = %asset.repo_name,
+                release_id = asset.release_id,
+                asset = %asset.filename,
+                "asset is gone, skipping it"
+            );
+            return Ok(None);
+        };
         match self.deb_extractor.extract_metadata(deb_file.path()).await {
             Ok(metadata) => Ok(Some(entity::Package { metadata, asset })),
             Err(err) => {
@@ -1077,7 +1095,7 @@ SHA256:
             });
         mock_package_source
             .expect_fetch_deb()
-            .returning(|_asset| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
 
         let mut mock_release_store = MockReleaseStore::new();
         mock_release_store
@@ -1717,7 +1735,7 @@ SHA256:
         mock_package_source
             .expect_fetch_deb()
             .times(1)
-            .returning(|_asset| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
 
         let mut mock_release_tracker = MockReleaseTracker::new();
         // Release 1 is already scanned, release 2 is not
@@ -2252,7 +2270,7 @@ SHA256:
             });
         mock_package_source
             .expect_fetch_apk()
-            .returning(|_asset| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
 
         let mut mock_release_tracker = MockReleaseTracker::new();
         mock_release_tracker
@@ -2370,7 +2388,7 @@ SHA256:
         mock_package_source
             .expect_fetch_apk()
             .times(1)
-            .returning(|_asset| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
 
         let mut mock_release_tracker = MockReleaseTracker::new();
         mock_release_tracker
@@ -2963,7 +2981,7 @@ SHA256:
         let mut mock_package_source = MockPackageSource::new();
         mock_package_source
             .expect_fetch_apk()
-            .returning(|_asset| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
 
         let asset = ApkAsset {
             repo_owner: "owner".to_string(),

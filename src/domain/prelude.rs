@@ -158,11 +158,11 @@ mockall::mock! {
 
 /// Abstracts the source of .deb packages (e.g., GitHub Releases).
 pub trait PackageSource: Send + Sync + 'static {
-    /// Download a .deb asset.
+    /// Download a .deb asset. `None` when the asset is permanently gone (HTTP 404 or 410).
     fn fetch_deb(
         &self,
         asset: &DebAsset,
-    ) -> impl Future<Output = anyhow::Result<temp_file::TempFile>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Option<temp_file::TempFile>>> + Send;
 
     /// Stream releases with their .deb assets for incremental processing.
     fn stream_releases_with_assets(
@@ -170,11 +170,11 @@ pub trait PackageSource: Send + Sync + 'static {
         repo: &str,
     ) -> impl Future<Output = anyhow::Result<Vec<ReleaseWithAssets>>> + Send;
 
-    /// Download an .apk asset.
+    /// Download an .apk asset. `None` when the asset is permanently gone (HTTP 404 or 410).
     fn fetch_apk(
         &self,
         asset: &ApkAsset,
-    ) -> impl Future<Output = anyhow::Result<temp_file::TempFile>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Option<temp_file::TempFile>>> + Send;
 
     /// Stream releases with their .apk assets for incremental processing.
     fn stream_apk_releases_with_assets(
@@ -195,7 +195,7 @@ mockall::mock! {
         fn fetch_deb(
             &self,
             asset: &DebAsset,
-        ) -> impl Future<Output = anyhow::Result<temp_file::TempFile>> + Send;
+        ) -> impl Future<Output = anyhow::Result<Option<temp_file::TempFile>>> + Send;
         fn stream_releases_with_assets(
             &self,
             repo: &str,
@@ -203,7 +203,7 @@ mockall::mock! {
         fn fetch_apk(
             &self,
             asset: &ApkAsset,
-        ) -> impl Future<Output = anyhow::Result<temp_file::TempFile>> + Send;
+        ) -> impl Future<Output = anyhow::Result<Option<temp_file::TempFile>>> + Send;
         fn stream_apk_releases_with_assets(
             &self,
             repo: &str,
