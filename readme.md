@@ -4,8 +4,6 @@ A minimal Debian/Ubuntu APT repository proxy written in Rust. It exposes a valid
 
 ## Features
 
-See [docs/api.md](docs/api.md) for the full HTTP API reference.
-
 - **Full APT Repository Structure**: Exposes standard Debian repository endpoints:
   - `dists/<suite>/Release` - Repository metadata
   - `dists/<suite>/InRelease` - Signed repository metadata
@@ -14,6 +12,8 @@ See [docs/api.md](docs/api.md) for the full HTTP API reference.
   - `dists/<suite>/<component>/binary-<arch>/by-hash/SHA256/<hash>` - By-hash index retrieval
   - `dists/<suite>/<component>/i18n/Translation-<lang>(.gz|.bz2|.xz)` - Package descriptions
   - `pool/main/.../*.deb` - Package downloads (302 redirects to GitHub)
+
+See [docs/api.md](docs/api.md) for the full HTTP API reference.
 
 - **GPG Signing**: Full support for signed releases with `InRelease` and `Release.gpg`
 

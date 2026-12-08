@@ -2,7 +2,7 @@
 
 inapt serves an APT repository and an APK repository over HTTP. Every route uses the `GET` method. axum also answers `HEAD` on `GET` routes, with the body removed. The server serves one APT suite, `stable`: the suite is part of each `/dists/stable/...` path, and no other suite name is routed (tracked in [#166](https://github.com/jdrouet/inapt/issues/166)).
 
-Error responses carry a short plain-text body, `Content-Type: text/plain; charset=utf-8`, unless a route says otherwise. A path that matches no route returns axum's default `404 Not Found` with an empty body (see [Unmatched paths](#unmatched-paths)).
+Error responses carry a short plain-text body, `Content-Type: text/plain; charset=utf-8`, unless a route says otherwise.
 
 ## Summary
 
@@ -32,7 +32,7 @@ Runs `SELECT 1` against the SQLite database.
 
 ## APT
 
-All APT metadata comes from the latest stored release. The server rebuilds it after each synchronisation with GitHub.
+All APT metadata comes from the latest stored release. The server rebuilds it after each synchronisation with GitHub, unless every configured repository failed and a release already exists. In that case the previous release stays.
 
 ### GET /dists/stable/Release
 
@@ -42,7 +42,7 @@ Returns the release metadata as a Debian control document (`Origin`, `Label`, `S
 - `404 Not Found`, body `release not found`: no release is stored yet.
 - `500 Internal Server Error`: the lookup failed. The body is the error message.
 
-When no release exists after the first synchronisation and every configured repository failed to sync, the server stores and serves an empty release ([#171](https://github.com/jdrouet/inapt/issues/171), [#204](https://github.com/jdrouet/inapt/pull/204)). It lists one architecture, `amd64`, whose `Packages` file is empty, so the document still contains checksum entries, which apt requires. If at least one repository succeeded, or a release already exists, that case does not apply. Until a release is stored, the route returns the 404 above.
+Whenever the release is rebuilt and no packages are stored, the server serves an empty release: a fresh install where every repository failed, no repositories configured, or repositories with no `.deb` assets ([#171](https://github.com/jdrouet/inapt/issues/171), [#204](https://github.com/jdrouet/inapt/pull/204)). It lists one architecture, `amd64`, whose `Packages` file is empty, so the checksum entries that apt requires are still present. Until a release is stored, the route returns the 404 above.
 
 ### GET /dists/stable/InRelease
 
@@ -93,8 +93,6 @@ Returns the plain or the gzip-compressed Packages index, depending on which hash
 - `500 Internal Server Error`, body `unable to find architecture by hash`, `unable to fetch packages` or `unable to compress response`.
 
 ### GET /dists/stable/main/i18n/by-hash/SHA256/{hash}
-
-Added in [#156](https://github.com/jdrouet/inapt/issues/156) ([#182](https://github.com/jdrouet/inapt/pull/182)).
 
 Path parameter: `hash`, the SHA256 listed in `Release` for `main/i18n/Translation-en` (plain) or `main/i18n/Translation-en.gz` (compressed).
 
