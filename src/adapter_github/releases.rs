@@ -2,7 +2,7 @@ use crate::adapter_github::entity::Repository;
 
 impl super::Client {
     /// Download a remote asset to a temporary file by URL.
-    async fn download_asset(&self, url: &str) -> anyhow::Result<temp_file::TempFile> {
+    async fn download_asset(&self, url: &str) -> anyhow::Result<Option<temp_file::TempFile>> {
         use futures::StreamExt;
 
         let file = temp_file::empty();
@@ -13,20 +13,21 @@ impl super::Client {
             .open(file.path())
             .await?;
 
-        let mut byte_stream = self
-            .inner
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes_stream();
+        let response = self.inner.get(url).send().await?;
+        if matches!(
+            response.status(),
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+        ) {
+            return Ok(None);
+        }
+        let mut byte_stream = response.error_for_status()?.bytes_stream();
         tracing::info!("downloading file");
         while let Some(item) = byte_stream.next().await {
             tokio::io::copy(&mut item?.as_ref(), &mut tmp_file).await?;
         }
         tracing::info!("download complete");
 
-        Ok(file)
+        Ok(Some(file))
     }
 
     /// Parse a "owner/name" repo string into its two parts.
@@ -41,7 +42,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
     async fn fetch_deb(
         &self,
         asset: &crate::domain::entity::DebAsset,
-    ) -> anyhow::Result<temp_file::TempFile> {
+    ) -> anyhow::Result<Option<temp_file::TempFile>> {
         self.download_asset(&asset.url).await
     }
 
@@ -86,7 +87,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
     async fn fetch_apk(
         &self,
         asset: &crate::domain::entity::ApkAsset,
-    ) -> anyhow::Result<temp_file::TempFile> {
+    ) -> anyhow::Result<Option<temp_file::TempFile>> {
         self.download_asset(&asset.url).await
     }
 
@@ -213,11 +214,29 @@ mod tests {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     }
 
+    async fn gone() -> (StatusCode, &'static str) {
+        (StatusCode::GONE, "gone")
+    }
+
+    async fn forbidden() -> (StatusCode, &'static str) {
+        (StatusCode::FORBIDDEN, "forbidden")
+    }
+
+    async fn too_many_requests() -> (StatusCode, &'static str) {
+        (StatusCode::TOO_MANY_REQUESTS, "slow down")
+    }
+
     #[tokio::test]
     async fn should_fail_when_asset_download_returns_error_status() {
         use crate::domain::entity::{ApkAsset, DebAsset};
 
-        let client = client_for(Router::new().fallback(unavailable)).await;
+        let client = client_for(
+            Router::new()
+                .route("/forbidden", axum::routing::get(forbidden))
+                .route("/limited", axum::routing::get(too_many_requests))
+                .fallback(unavailable),
+        )
+        .await;
         let url = format!("{}/asset", client.base_url);
         let deb = DebAsset {
             repo_owner: "o".into(),
@@ -247,5 +266,49 @@ mod tests {
             client.fetch_apk(&apk).await.is_err(),
             "apk download saved an HTTP error response as the asset"
         );
+        for path in ["forbidden", "limited"] {
+            let deb = DebAsset {
+                url: format!("{}/{path}", client.base_url),
+                ..deb.clone()
+            };
+            assert!(
+                client.fetch_deb(&deb).await.is_err(),
+                "{path} download must not be skipped"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn should_skip_asset_when_download_is_gone() {
+        use crate::domain::entity::{ApkAsset, DebAsset};
+
+        let client = client_for(
+            Router::new()
+                .route("/gone", axum::routing::get(gone))
+                .fallback(not_found),
+        )
+        .await;
+        let deb = DebAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 1,
+            filename: "a.deb".into(),
+            url: format!("{}/missing", client.base_url),
+            size: 1,
+            sha256: None,
+        };
+        let apk = ApkAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 2,
+            filename: "a.apk".into(),
+            url: format!("{}/gone", client.base_url),
+            size: 1,
+            sha256: None,
+        };
+        assert!(client.fetch_deb(&deb).await.unwrap().is_none());
+        assert!(client.fetch_apk(&apk).await.unwrap().is_none());
     }
 }

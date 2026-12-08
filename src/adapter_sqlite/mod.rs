@@ -1678,7 +1678,7 @@ mod tests {
         let mut working = source(MockPackageSource::new());
         working
             .expect_fetch_deb()
-            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_| Box::pin(async { Ok(Some(temp_file::empty())) }));
         let mut extractor = MockDebMetadataExtractor::new();
         extractor
             .expect_extract_metadata()
@@ -1744,7 +1744,7 @@ mod tests {
         let mut working = source();
         working
             .expect_fetch_apk()
-            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+            .returning(|_| Box::pin(async { Ok(Some(temp_file::empty())) }));
         let mut extractor = MockApkMetadataExtractor::new();
         extractor
             .expect_extract_metadata()
@@ -1775,5 +1775,259 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 1);
+    }
+
+    enum Fetch {
+        Gone,
+        Fails,
+        Healthy,
+    }
+
+    async fn scanned_release_ids(storage: &SqliteStorage, kind: ReleaseKind) -> Vec<u64> {
+        let ids: Vec<_> = [1, 2]
+            .into_iter()
+            .map(|release_id| ReleaseIdentifier {
+                repo_owner: "owner".into(),
+                repo_name: "repo".into(),
+                release_id,
+            })
+            .collect();
+        let mut scanned: Vec<u64> = storage
+            .filter_scanned_releases(kind, &ids)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        scanned.sort();
+        scanned
+    }
+
+    fn gone_test_deb(asset_id: u64, release_id: u64) -> Package {
+        restart_package(asset_id, release_id, &format!("pkg-{asset_id}"), "sha")
+    }
+
+    fn gone_test_apk(asset_id: u64, release_id: u64) -> ApkPackage {
+        let mut package = create_test_apk_package(asset_id, release_id);
+        package.metadata.name = format!("pkg-{asset_id}");
+        package.asset.filename = format!("pkg-{asset_id}-1.0.0-r0.apk");
+        package
+    }
+
+    fn id_of(path: &std::path::Path) -> u64 {
+        std::fs::read_to_string(path).unwrap().parse().unwrap()
+    }
+
+    fn deb_gone_source(fetches: &[(u64, Fetch)]) -> MockPackageSource {
+        let mut source = MockPackageSource::new();
+        source.expect_stream_releases_with_assets().returning(|_| {
+            Box::pin(async {
+                Ok(vec![
+                    crate::domain::entity::ReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        assets: vec![gone_test_deb(100, 1).asset, gone_test_deb(101, 1).asset],
+                    },
+                    crate::domain::entity::ReleaseWithAssets {
+                        release_id: 2,
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        assets: vec![gone_test_deb(200, 2).asset],
+                    },
+                ])
+            })
+        });
+        for (id, fetch) in fetches {
+            let id = *id;
+            let call = source
+                .expect_fetch_deb()
+                .withf(move |asset| asset.asset_id == id)
+                .times(1);
+            match fetch {
+                Fetch::Gone => call.returning(|_| Box::pin(async { Ok(None) })),
+                Fetch::Fails => {
+                    call.returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }))
+                }
+                Fetch::Healthy => call.returning(move |_| {
+                    Box::pin(async move {
+                        Ok(Some(
+                            temp_file::empty()
+                                .with_contents(id.to_string().as_bytes())
+                                .unwrap(),
+                        ))
+                    })
+                }),
+            };
+        }
+        source
+    }
+
+    fn apk_gone_source(fetches: &[(u64, Fetch)]) -> MockPackageSource {
+        let mut source = MockPackageSource::new();
+        source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_| {
+                Box::pin(async {
+                    Ok(vec![
+                        crate::domain::entity::ApkReleaseWithAssets {
+                            release_id: 1,
+                            repo_owner: "owner".into(),
+                            repo_name: "repo".into(),
+                            assets: vec![gone_test_apk(100, 1).asset, gone_test_apk(101, 1).asset],
+                        },
+                        crate::domain::entity::ApkReleaseWithAssets {
+                            release_id: 2,
+                            repo_owner: "owner".into(),
+                            repo_name: "repo".into(),
+                            assets: vec![gone_test_apk(200, 2).asset],
+                        },
+                    ])
+                })
+            });
+        for (id, fetch) in fetches {
+            let id = *id;
+            let call = source
+                .expect_fetch_apk()
+                .withf(move |asset| asset.asset_id == id)
+                .times(1);
+            match fetch {
+                Fetch::Gone => call.returning(|_| Box::pin(async { Ok(None) })),
+                Fetch::Fails => {
+                    call.returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }))
+                }
+                Fetch::Healthy => call.returning(move |_| {
+                    Box::pin(async move {
+                        Ok(Some(
+                            temp_file::empty()
+                                .with_contents(id.to_string().as_bytes())
+                                .unwrap(),
+                        ))
+                    })
+                }),
+            };
+        }
+        source
+    }
+
+    // A release mixing a gone asset and a temporary failure is re-downloaded until it is scanned.
+    #[tokio::test]
+    async fn should_skip_gone_deb_asset_and_mark_release_scanned() {
+        let storage = create_test_storage().await;
+        let repos = vec!["owner/repo".to_string()];
+        let extractor = || {
+            let mut extractor = MockDebMetadataExtractor::new();
+            extractor.expect_extract_metadata().returning(|path| {
+                let id = id_of(path);
+                Box::pin(async move { Ok(gone_test_deb(id, 0).metadata) })
+            });
+            extractor
+        };
+
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]);
+        assert!(
+            svc.synchronize().await.is_err(),
+            "temporary failure must fail the sync"
+        );
+        assert!(
+            scanned_release_ids(&storage, ReleaseKind::Deb)
+                .await
+                .is_empty()
+        );
+
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = deb_gone_source(&[
+            (100, Fetch::Gone),
+            (101, Fetch::Healthy),
+            (200, Fetch::Healthy),
+        ]);
+        svc.deb_extractor = extractor();
+        svc.synchronize()
+            .await
+            .expect("a gone asset must not fail the sync");
+        assert!(storage.find_package_by_asset_id(101).await.is_some());
+        assert!(storage.find_package_by_asset_id(200).await.is_some());
+        assert!(storage.find_package_by_asset_id(100).await.is_none());
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![1, 2]
+        );
+        let plain = svc.packages_file("amd64").await.unwrap();
+        assert!(plain.contains("Package: pkg-101\n"));
+        assert!(plain.contains("Package: pkg-200\n"));
+        assert!(!plain.contains("pkg-100"));
+
+        let mut idle = deb_gone_source(&[]);
+        idle.expect_fetch_deb().never();
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        let mut svc = restart_service(&storage, repos);
+        svc.package_source = idle;
+        svc.deb_extractor = extractor;
+        svc.synchronize().await.unwrap();
+        assert_eq!(storage.list_all_packages().await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn should_skip_gone_apk_asset_and_mark_release_scanned() {
+        use crate::domain::prelude::ApkRepositoryReader;
+
+        let storage = create_test_storage().await;
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().returning(|path| {
+            let id = id_of(path);
+            Box::pin(async move { Ok(gone_test_apk(id, 0).metadata) })
+        });
+        let svc = apk_service(
+            &storage,
+            apk_gone_source(&[
+                (100, Fetch::Gone),
+                (101, Fetch::Healthy),
+                (200, Fetch::Healthy),
+            ]),
+            extractor,
+        );
+        svc.synchronize()
+            .await
+            .expect("a gone asset must not fail the sync");
+        for id in [101, 200] {
+            assert!(
+                storage
+                    .find_apk_package_by_asset_id(id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(100)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![1, 2]
+        );
+        for served in ["pkg-101-1.0.0-r0.apk", "pkg-200-1.0.0-r0.apk"] {
+            assert!(svc.apk_package("x86_64", served).await.unwrap().is_some());
+        }
+        assert!(
+            svc.apk_package("x86_64", "pkg-100-1.0.0-r0.apk")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut idle = apk_gone_source(&[]);
+        idle.expect_fetch_apk().never();
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        apk_service(&storage, idle, extractor)
+            .synchronize()
+            .await
+            .unwrap();
+        assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 2);
     }
 }
