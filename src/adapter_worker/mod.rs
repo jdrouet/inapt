@@ -92,7 +92,7 @@ where
     async fn run(mut self) {
         tracing::info!("starting worker");
         let mut interval = tokio::time::interval(self.interval);
-        let mut failures = 0u64;
+        let mut failures = 0u32;
         loop {
             tokio::select! {
                 _ = interval.tick() => {}
@@ -121,15 +121,22 @@ where
                 }
             }
 
-            if has_error {
-                failures += 1;
-                let wait = failures * 30;
-                tracing::error!(wait, "synchro failed, retrying later");
-                interval.reset_after(Duration::from_secs(wait));
-            } else {
-                failures = 0;
-                tracing::info!("synchro completed");
+            if let Some(wait) = on_sync_result(&mut failures, has_error, self.interval) {
+                interval.reset_after(wait);
             }
         }
+    }
+}
+
+fn on_sync_result(failures: &mut u32, has_error: bool, _interval: Duration) -> Option<Duration> {
+    if has_error {
+        *failures += 1;
+        let wait = Duration::from_secs(u64::from(*failures) * 30);
+        tracing::error!(wait = wait.as_secs(), "synchro failed, retrying later");
+        Some(wait)
+    } else {
+        *failures = 0;
+        tracing::info!("synchro completed");
+        None
     }
 }
