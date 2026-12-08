@@ -296,12 +296,6 @@ impl SqliteStorage {
         })
     }
 
-    /// Invalidate the release cache when packages change
-    async fn invalidate_cache(&self) {
-        let mut cache = self.release_cache.write().await;
-        *cache = None;
-    }
-
     /// Fetch the latest release metadata row from the database
     #[tracing::instrument(
         skip(pool),
@@ -726,7 +720,6 @@ impl crate::domain::prelude::PackageStore for SqliteStorage {
 
         query_builder.build().execute(&self.pool).await?;
 
-        self.invalidate_cache().await;
         Ok(())
     }
 
@@ -1213,6 +1206,47 @@ mod tests {
         let found = storage.find_latest_release().await;
         assert!(found.is_some());
         assert_eq!(found.unwrap().origin, "Second");
+    }
+
+    #[tokio::test]
+    async fn should_keep_latest_release_when_packages_inserted() {
+        use crate::domain::prelude::{ReleaseIdentifier, ReleaseKind};
+
+        let storage = create_test_storage().await;
+        storage
+            .mark_releases_scanned(
+                ReleaseKind::Deb,
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    release_id: 1,
+                }],
+            )
+            .await
+            .unwrap();
+        storage
+            .insert_release(ReleaseMetadata {
+                origin: "Previous".into(),
+                label: "Previous".into(),
+                suite: "stable".into(),
+                version: "1.0".into(),
+                codename: "previous".into(),
+                date: Utc::now(),
+                architectures: vec![],
+                components: vec!["main".to_string()],
+                description: "Previous release".into(),
+                translation: Default::default(),
+            })
+            .await;
+
+        storage
+            .insert_packages(&[create_test_package(100, 1)])
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
+        let found = storage.find_latest_release().await;
+        assert_eq!(found.unwrap().origin, "Previous");
     }
 
     fn create_test_apk_package(asset_id: u64, release_id: u64) -> ApkPackage {
