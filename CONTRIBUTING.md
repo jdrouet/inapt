@@ -179,6 +179,8 @@ inapt follows a hexagonal (ports & adapters) architecture:
 - **Adapters** (`src/adapter_*/`): Implementations for external systems (HTTP, GitHub, SQLite, etc.)
 - **Traits** (`src/domain/prelude.rs`): Interfaces that adapters implement
 
+Architectural decisions and their reasons are recorded in [docs/adr/](docs/adr/). Read them before proposing a change that reverses one.
+
 When adding new features:
 1. Define any new traits in the domain layer
 2. Implement adapters for external integrations
