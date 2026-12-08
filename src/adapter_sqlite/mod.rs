@@ -65,11 +65,13 @@ const SQL_SELECT_DEB_ASSET_BY_ID: &str = r#"
     FROM deb_assets WHERE id = ?
 "#;
 
+// The id order makes the highest asset id win a duplicate name+version, like the reload query.
 const SQL_SELECT_ALL_DEB_ASSETS: &str = r#"
     SELECT id, release_id, repo_owner, repo_name, filename, url, size, sha256,
            pkg_name, pkg_version, pkg_section, pkg_priority, pkg_architecture,
            pkg_maintainer, pkg_description, pkg_others, file_size, file_sha256
     FROM deb_assets
+    ORDER BY id
 "#;
 
 const SQL_INSERT_APK_ASSETS_BATCH: &str = r#"
@@ -296,12 +298,6 @@ impl SqliteStorage {
         })
     }
 
-    /// Invalidate the release cache when packages change
-    async fn invalidate_cache(&self) {
-        let mut cache = self.release_cache.write().await;
-        *cache = None;
-    }
-
     /// Fetch the latest release metadata row from the database
     #[tracing::instrument(
         skip(pool),
@@ -371,7 +367,9 @@ impl SqliteStorage {
         for name in arch_names {
             separated.push_bind(*name);
         }
-        separated.push_unseparated(")");
+        // Order and dedup must reproduce the hashes stored at sync time: the builder sorts
+        // by name then version, and the highest asset id wins a duplicate.
+        separated.push_unseparated(") ORDER BY pkg_name, pkg_version, id");
 
         let all_packages: Vec<SqliteWrapper<Package>> =
             query_builder.build_query_as().fetch_all(pool).await?;
@@ -379,9 +377,18 @@ impl SqliteStorage {
         let mut map: HashMap<String, Vec<Package>> = HashMap::new();
         for pkg in all_packages {
             let pkg = pkg.into_inner();
-            map.entry(pkg.metadata.control.architecture.clone())
-                .or_default()
-                .push(pkg);
+            let list = map
+                .entry(pkg.metadata.control.architecture.clone())
+                .or_default();
+            match list.last_mut() {
+                Some(last)
+                    if last.metadata.control.package == pkg.metadata.control.package
+                        && last.metadata.control.version == pkg.metadata.control.version =>
+                {
+                    *last = pkg;
+                }
+                _ => list.push(pkg),
+            }
         }
         Ok(map)
     }
@@ -726,7 +733,6 @@ impl crate::domain::prelude::PackageStore for SqliteStorage {
 
         query_builder.build().execute(&self.pool).await?;
 
-        self.invalidate_cache().await;
         Ok(())
     }
 
@@ -884,9 +890,18 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::io::Write;
+    use std::marker::PhantomData;
+
+    use flate2::write::GzEncoder;
+    use sha2::Digest;
 
     use super::*;
-    use crate::domain::prelude::{ApkPackageStore, PackageStore, ReleaseStore, ReleaseTracker};
+    use crate::domain::prelude::{
+        ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
+        MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
+        MockRsaSigner, PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseStore, ReleaseTracker,
+    };
 
     async fn create_test_storage() -> SqliteStorage {
         let temp_dir = temp_file::empty();
@@ -1215,6 +1230,47 @@ mod tests {
         assert_eq!(found.unwrap().origin, "Second");
     }
 
+    #[tokio::test]
+    async fn should_keep_latest_release_when_packages_inserted() {
+        use crate::domain::prelude::{ReleaseIdentifier, ReleaseKind};
+
+        let storage = create_test_storage().await;
+        storage
+            .mark_releases_scanned(
+                ReleaseKind::Deb,
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    release_id: 1,
+                }],
+            )
+            .await
+            .unwrap();
+        storage
+            .insert_release(ReleaseMetadata {
+                origin: "Previous".into(),
+                label: "Previous".into(),
+                suite: "stable".into(),
+                version: "1.0".into(),
+                codename: "previous".into(),
+                date: Utc::now(),
+                architectures: vec![],
+                components: vec!["main".to_string()],
+                description: "Previous release".into(),
+                translation: Default::default(),
+            })
+            .await;
+
+        storage
+            .insert_packages(&[create_test_package(100, 1)])
+            .await
+            .unwrap();
+
+        assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
+        let found = storage.find_latest_release().await;
+        assert_eq!(found.unwrap().origin, "Previous");
+    }
+
     fn create_test_apk_package(asset_id: u64, release_id: u64) -> ApkPackage {
         ApkPackage {
             metadata: ApkMetadata {
@@ -1443,5 +1499,281 @@ mod tests {
         let packages = storage.list_all_apk_packages().await.unwrap();
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].metadata.version, "2.0.0-r0");
+    }
+
+    fn restart_package(asset_id: u64, release_id: u64, name: &str, sha256: &str) -> Package {
+        let mut package = create_test_package(asset_id, release_id);
+        package.metadata.control.package = name.to_string();
+        package.metadata.file.sha256 = sha256.to_string();
+        package.asset.filename = format!("{name}_1.0.0_amd64.deb");
+        package
+    }
+
+    fn restart_service(
+        storage: &SqliteStorage,
+        repositories: Vec<String>,
+    ) -> crate::domain::AptRepositoryService<
+        chrono::Utc,
+        MockPackageSource,
+        SqliteStorage,
+        MockDebMetadataExtractor,
+        MockPGPCipher,
+        SqliteStorage,
+        SqliteStorage,
+    > {
+        crate::domain::AptRepositoryService {
+            config: Arc::new(crate::domain::Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories,
+            }),
+            clock: PhantomData,
+            package_source: MockPackageSource::new(),
+            release_storage: storage.clone(),
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: storage.clone(),
+            package_store: storage.clone(),
+        }
+    }
+
+    async fn assert_packages_match_release(svc: &impl AptRepositoryReader) -> String {
+        let release = svc.release_metadata().await.unwrap().unwrap();
+        let arch = release
+            .architectures
+            .iter()
+            .find(|a| a.name == "amd64")
+            .unwrap();
+        let plain = svc.packages_file("amd64").await.unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(plain.as_bytes()).unwrap();
+        let gz = encoder.finish().unwrap();
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(plain.as_bytes())),
+            arch.plain_sha256
+        );
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(&gz)),
+            arch.compressed_sha256
+        );
+        plain
+    }
+
+    #[tokio::test]
+    async fn should_serve_packages_matching_release_hashes_when_storage_reopened() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            let rel = |release_id| ReleaseIdentifier {
+                repo_owner: "owner".into(),
+                repo_name: "repo".into(),
+                release_id,
+            };
+            storage
+                .mark_releases_scanned(ReleaseKind::Deb, &[rel(1), rel(2)])
+                .await
+                .unwrap();
+            storage
+                .insert_packages(&[
+                    restart_package(1, 1, "zeta", "z"),
+                    restart_package(2, 1, "alpha", "a-old"),
+                    restart_package(3, 2, "alpha", "a-new"),
+                ])
+                .await
+                .unwrap();
+            let svc = restart_service(&storage, vec![]);
+            svc.synchronize().await.unwrap();
+            assert_packages_match_release(&svc).await;
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let plain = assert_packages_match_release(&restart_service(&storage, vec![])).await;
+
+        assert_eq!(plain.matches("Package: alpha\n").count(), 1);
+        assert!(plain.contains("SHA256: a-new"));
+        assert!(!plain.contains("a-old"));
+    }
+
+    fn apk_service(
+        storage: &SqliteStorage,
+        package_source: MockPackageSource,
+        apk_extractor: MockApkMetadataExtractor,
+    ) -> crate::domain::ApkRepositoryService<
+        MockPackageSource,
+        MockApkMetadataExtractor,
+        MockRsaSigner,
+        SqliteStorage,
+        SqliteStorage,
+    > {
+        crate::domain::ApkRepositoryService {
+            config: Arc::new(crate::domain::Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec!["owner/repo".to_string()],
+            }),
+            package_source,
+            apk_extractor,
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: storage.clone(),
+            apk_package_store: storage.clone(),
+        }
+    }
+
+    async fn is_scanned(storage: &SqliteStorage, kind: ReleaseKind) -> bool {
+        storage
+            .filter_scanned_releases(
+                kind,
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".into(),
+                    repo_name: "repo".into(),
+                    release_id: 1,
+                }],
+            )
+            .await
+            .unwrap()
+            .contains(&1)
+    }
+
+    #[tokio::test]
+    async fn should_retry_deb_release_when_download_failed() {
+        let storage = create_test_storage().await;
+        let release = || crate::domain::entity::ReleaseWithAssets {
+            release_id: 1,
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            assets: vec![create_test_package(100, 1).asset],
+        };
+        let source = |mut source: MockPackageSource| {
+            source
+                .expect_stream_releases_with_assets()
+                .returning(move |_| Box::pin(async move { Ok(vec![release()]) }));
+            source
+        };
+        let repos = vec!["owner/repo".to_string()];
+
+        let mut failing = source(MockPackageSource::new());
+        failing
+            .expect_fetch_deb()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }));
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = failing;
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed download must fail the sync"
+        );
+        assert!(
+            !is_scanned(&storage, ReleaseKind::Deb).await,
+            "deb release marked scanned after failed download"
+        );
+
+        let mut working = source(MockPackageSource::new());
+        working
+            .expect_fetch_deb()
+            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_package(100, 1).metadata) }));
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = working;
+        svc.deb_extractor = extractor;
+        svc.synchronize().await.unwrap();
+        assert!(
+            storage.find_package_by_asset_id(100).await.is_some(),
+            "deb release not retried after failed download"
+        );
+        assert!(
+            is_scanned(&storage, ReleaseKind::Deb).await,
+            "deb release not marked scanned after successful retry"
+        );
+
+        let mut idle = source(MockPackageSource::new());
+        idle.expect_fetch_deb().never();
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        let mut svc = restart_service(&storage, repos);
+        svc.package_source = idle;
+        svc.deb_extractor = extractor;
+        svc.synchronize().await.unwrap();
+        assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_retry_apk_release_when_download_failed() {
+        let storage = create_test_storage().await;
+        let source = || {
+            let mut source = MockPackageSource::new();
+            source
+                .expect_stream_apk_releases_with_assets()
+                .returning(|_| {
+                    Box::pin(async {
+                        Ok(vec![crate::domain::entity::ApkReleaseWithAssets {
+                            release_id: 1,
+                            repo_owner: "owner".into(),
+                            repo_name: "repo".into(),
+                            assets: vec![create_test_apk_package(100, 1).asset],
+                        }])
+                    })
+                });
+            source
+        };
+
+        let mut failing = source();
+        failing
+            .expect_fetch_apk()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("download failed")) }));
+        let svc = apk_service(&storage, failing, MockApkMetadataExtractor::new());
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed download must fail the sync"
+        );
+        assert!(
+            !is_scanned(&storage, ReleaseKind::Apk).await,
+            "apk release marked scanned after failed download"
+        );
+
+        let mut working = source();
+        working
+            .expect_fetch_apk()
+            .returning(|_| Box::pin(async { Ok(temp_file::empty()) }));
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_apk_package(100, 1).metadata) }));
+        apk_service(&storage, working, extractor)
+            .synchronize()
+            .await
+            .unwrap();
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(100)
+                .await
+                .unwrap()
+                .is_some(),
+            "apk release not retried after failed download"
+        );
+        assert!(
+            is_scanned(&storage, ReleaseKind::Apk).await,
+            "apk release not marked scanned after successful retry"
+        );
+
+        let mut idle = source();
+        idle.expect_fetch_apk().never();
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().never();
+        apk_service(&storage, idle, extractor)
+            .synchronize()
+            .await
+            .unwrap();
+        assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 1);
     }
 }

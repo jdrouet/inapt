@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context as _;
 use flate2::{Compression, write::GzEncoder};
 
 // md-5 and sha2 are on different digest versions, so each Digest trait must be
@@ -96,7 +97,8 @@ where
         let releases = self
             .package_source
             .stream_apk_releases_with_assets(repo)
-            .await?;
+            .await
+            .with_context(|| format!("repository {repo}"))?;
 
         if releases.is_empty() {
             return Ok(());
@@ -140,10 +142,6 @@ where
             })
             .collect();
 
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Apk, &releases_to_mark)
-            .await?;
-
         let mut packages_to_insert = Vec::new();
         for release in unscanned_releases {
             tracing::info!(
@@ -158,6 +156,12 @@ where
                 }
             }
         }
+
+        // Mark only after every asset is fetched so a failed download is retried;
+        // it must still precede the insert (assets reference github_releases).
+        self.release_tracker
+            .mark_releases_scanned(prelude::ReleaseKind::Apk, &releases_to_mark)
+            .await?;
 
         if !packages_to_insert.is_empty() {
             self.apk_package_store
@@ -293,7 +297,7 @@ impl Config {
         Cow::Borrowed("Debian")
     }
     pub const fn default_suite() -> Cow<'static, str> {
-        Cow::Borrowed("Stable")
+        Cow::Borrowed("stable")
     }
     pub const fn default_version() -> Cow<'static, str> {
         Cow::Borrowed("0.1.0")
@@ -403,6 +407,27 @@ where
         Ok(None)
     }
 
+    async fn find_translation_by_hash(
+        &self,
+        hash: &str,
+    ) -> anyhow::Result<Option<prelude::TranslationHashMatch>> {
+        let Some(received) = self.release_storage.find_latest_release().await else {
+            return Ok(None);
+        };
+        // Release lists Translation only when there are architectures.
+        if received.architectures.is_empty() {
+            return Ok(None);
+        }
+        let translation = &received.translation;
+        if translation.plain_sha256 == hash {
+            return Ok(Some(prelude::TranslationHashMatch { compressed: false }));
+        }
+        if translation.compressed_sha256 == hash {
+            return Ok(Some(prelude::TranslationHashMatch { compressed: true }));
+        }
+        Ok(None)
+    }
+
     async fn translation_file(&self) -> anyhow::Result<String> {
         let Some(received) = self.release_storage.find_latest_release().await else {
             return Ok(String::new());
@@ -484,7 +509,8 @@ where
         let releases = self
             .package_source
             .stream_releases_with_assets(repo)
-            .await?;
+            .await
+            .with_context(|| format!("repository {repo}"))?;
 
         if releases.is_empty() {
             return Ok(());
@@ -532,11 +558,6 @@ where
             })
             .collect();
 
-        // Mark releases as scanned first (required for foreign key constraint on packages)
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Deb, &releases_to_mark)
-            .await?;
-
         // Process all assets and collect packages
         let mut packages_to_insert = Vec::new();
         for release in unscanned_releases {
@@ -552,6 +573,12 @@ where
                 }
             }
         }
+
+        // Mark only after every asset is fetched so a failed download is retried;
+        // it must still precede the insert (assets reference github_releases).
+        self.release_tracker
+            .mark_releases_scanned(prelude::ReleaseKind::Deb, &releases_to_mark)
+            .await?;
 
         // Batch insert all packages
         if !packages_to_insert.is_empty() {
@@ -585,16 +612,20 @@ where
             }
         }
 
-        // Rebuild release metadata from all stored packages
-        let all_packages = self.package_store.list_all_packages().await?;
-        let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
-        for package in all_packages {
-            builder.insert(package);
+        // A failed repo stores no packages, so when every repo fails the published release is still current.
+        let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
+        if !all_failed {
+            // Rebuild release metadata from all stored packages
+            let all_packages = self.package_store.list_all_packages().await?;
+            let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
+            for package in all_packages {
+                builder.insert(package);
+            }
+            let release = builder.build::<C>()?;
+            self.release_storage.insert_release(release).await;
         }
-        let release = builder.build::<C>()?;
 
         if errors.is_empty() {
-            self.release_storage.insert_release(release).await;
             Ok(())
         } else {
             Err(anyhow::anyhow!("synchronization failed"))
@@ -733,14 +764,14 @@ impl ArchitectureMetadataBuilder {
             if index > 0 {
                 plain_sha256_hasher.update(b"\n");
                 plain_md5_hasher.update(b"\n");
-                let _ = gz_encoder.write(b"\n")?;
+                gz_encoder.write_all(b"\n")?;
                 plain_size += 1;
             }
             let display = package.serialize().to_string();
             plain_size += display.len() as u64;
             plain_sha256_hasher.update(display.as_bytes());
             plain_md5_hasher.update(display.as_bytes());
-            let _ = gz_encoder.write(display.as_bytes())?;
+            gz_encoder.write_all(display.as_bytes())?;
             packages.push(package);
         }
 
@@ -774,6 +805,14 @@ mod tests {
     };
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn should_default_to_stable_when_suite_is_omitted() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.suite, "stable");
+        let config: Config = toml::from_str("suite = \"Stable\"").unwrap();
+        assert_eq!(config.suite, "Stable");
+    }
 
     struct UniqueClock;
 
@@ -1167,6 +1206,91 @@ SHA256:
         mock_package_store
             .expect_list_all_packages()
             .returning(|| Box::pin(async { Ok(vec![]) }));
+
+        let service = AptRepositoryService {
+            config,
+            clock: PhantomData::<UniqueClock>,
+            package_source: mock_package_source,
+            release_storage: mock_release_store,
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: MockReleaseTracker::new(),
+            package_store: mock_package_store,
+        };
+        let result = AptRepositoryWriter::synchronize(&service).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_publish_release_when_one_repository_fails() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["owner/good".to_string(), "owner/bad".to_string()],
+        });
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_releases_with_assets()
+            .returning(|repo| {
+                let result = if repo == "owner/bad" {
+                    Err(anyhow::anyhow!("fail"))
+                } else {
+                    Ok(vec![])
+                };
+                Box::pin(async move { result })
+            });
+
+        let mut mock_package_store = MockPackageStore::new();
+        mock_package_store.expect_list_all_packages().returning(|| {
+            Box::pin(async {
+                Ok(vec![Package {
+                    metadata: PackageMetadata {
+                        control: PackageControl {
+                            package: "good-pkg".to_string(),
+                            version: "1.0.0".to_string(),
+                            section: Some("main".to_string()),
+                            priority: "optional".to_string(),
+                            architecture: "amd64".to_string(),
+                            maintainer: "Tester <test@example.com>".to_string(),
+                            description: vec!["A good package".to_string()],
+                            others: HashMap::new(),
+                        },
+                        file: FileMetadata {
+                            size: 1234,
+                            sha256: "goodsha".to_string(),
+                        },
+                    },
+                    asset: DebAsset {
+                        repo_owner: "owner".to_string(),
+                        repo_name: "good".to_string(),
+                        release_id: 1,
+                        asset_id: 100,
+                        filename: "good-pkg_1.0.0_amd64.deb".to_string(),
+                        url: "http://example.com/good-pkg_1.0.0_amd64.deb".to_string(),
+                        size: 1234,
+                        sha256: None,
+                    },
+                }])
+            })
+        });
+
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_insert_release()
+            .withf(|release| {
+                release.architectures.iter().any(|arch| {
+                    arch.packages
+                        .iter()
+                        .any(|p| p.metadata.control.package == "good-pkg")
+                })
+            })
+            .times(1)
+            .returning(|_| Box::pin(async {}));
 
         let service = AptRepositoryService {
             config,
@@ -1824,6 +1948,102 @@ SHA256:
         let hash_match = result.unwrap().unwrap();
         assert_eq!(hash_match.architecture, "amd64");
         assert!(!hash_match.compressed);
+    }
+
+    #[tokio::test]
+    async fn should_find_translation_by_hash_when_release_lists_translation() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["testrepo".to_string()],
+        });
+        let arch_meta = crate::domain::entity::ArchitectureMetadata {
+            name: "amd64".to_string(),
+            plain_md5: "plainmd5".to_string(),
+            plain_sha256: "plainsha256".to_string(),
+            plain_size: 100,
+            compressed_md5: "compressedmd5".to_string(),
+            compressed_sha256: "compressedsha256".to_string(),
+            compressed_size: 50,
+            packages: vec![],
+        };
+        let release_meta = crate::domain::entity::ReleaseMetadata {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            date: chrono::Utc::now(),
+            architectures: vec![arch_meta],
+            components: vec!["main".to_string()],
+            description: "Test repo".into(),
+            translation: crate::domain::entity::TranslationMetadata {
+                plain_sha256: "trplain".into(),
+                compressed_sha256: "trgz".into(),
+                ..Default::default()
+            },
+        };
+
+        async fn lookup(
+            config: &Arc<Config>,
+            release: &crate::domain::entity::ReleaseMetadata,
+            hash: &str,
+        ) -> Option<bool> {
+            let release = release.clone();
+            let mut mock_release_store = MockReleaseStore::new();
+            mock_release_store
+                .expect_find_latest_release()
+                .returning(move || {
+                    let release = release.clone();
+                    Box::pin(async move { Some(release) })
+                });
+            let service = AptRepositoryService {
+                config: config.clone(),
+                clock: PhantomData::<UniqueClock>,
+                package_source: MockPackageSource::new(),
+                release_storage: mock_release_store,
+                deb_extractor: MockDebMetadataExtractor::new(),
+                pgp_cipher: MockPGPCipher::new(),
+                release_tracker: MockReleaseTracker::new(),
+                package_store: MockPackageStore::new(),
+            };
+            crate::domain::prelude::AptRepositoryReader::find_translation_by_hash(&service, hash)
+                .await
+                .unwrap()
+                .map(|found| found.compressed)
+        }
+
+        assert_eq!(
+            lookup(&config, &release_meta, "trplain").await,
+            Some(false),
+            "plain Translation-en hash"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "trgz").await,
+            Some(true),
+            "Translation-en.gz hash"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "compressedsha256").await,
+            None,
+            "Packages hash must not match Translation"
+        );
+        assert_eq!(
+            lookup(&config, &release_meta, "unknown").await,
+            None,
+            "unknown hash"
+        );
+        let mut no_architectures = release_meta.clone();
+        no_architectures.architectures.clear();
+        assert_eq!(
+            lookup(&config, &no_architectures, "trplain").await,
+            None,
+            "Translation not listed in Release when there are no architectures"
+        );
     }
 
     #[tokio::test]
@@ -2759,5 +2979,70 @@ SHA256:
         let result =
             crate::domain::prelude::PackageSource::fetch_apk(&mock_package_source, &asset).await;
         assert!(result.is_ok());
+    }
+
+    fn noisy_package(name: &str, seed: u64) -> Package {
+        let mut state = seed;
+        let mut noise = String::new();
+        while noise.len() < 1_000_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            noise.push_str(&format!("{state:016x}"));
+        }
+        Package {
+            metadata: PackageMetadata {
+                control: PackageControl {
+                    package: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    section: None,
+                    priority: "optional".to_string(),
+                    architecture: "amd64".to_string(),
+                    maintainer: "Tester <test@example.com>".to_string(),
+                    description: vec![noise],
+                    others: HashMap::new(),
+                },
+                file: FileMetadata {
+                    size: 1,
+                    sha256: "deadbeef".to_string(),
+                },
+            },
+            asset: DebAsset {
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                release_id: 1,
+                asset_id: seed,
+                filename: format!("{name}_1.0.0_amd64.deb"),
+                url: "https://example.com/pkg.deb".to_string(),
+                size: 1,
+                sha256: None,
+            },
+        }
+    }
+
+    #[test]
+    fn should_hash_the_whole_packages_text_when_compressing_large_input() {
+        use std::io::Write;
+
+        let mut builder = ArchitectureMetadataBuilder::default();
+        for (index, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            builder.insert(noisy_package(name, index as u64 + 1));
+        }
+        let metadata = builder.build("amd64".to_string()).unwrap();
+
+        let text = metadata
+            .packages
+            .iter()
+            .map(|package| package.serialize().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text.as_bytes()).unwrap();
+        let expected = encoder.finish().unwrap();
+
+        assert_eq!(
+            metadata.compressed_sha256,
+            hex::encode(sha2::Sha256::digest(&expected))
+        );
     }
 }

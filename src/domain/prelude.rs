@@ -56,6 +56,12 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
         &self,
         hash: &str,
     ) -> impl Future<Output = anyhow::Result<Option<ArchitectureHashMatch>>> + Send;
+
+    /// Find the Translation-en file by hash (SHA256), plain or compressed.
+    fn find_translation_by_hash(
+        &self,
+        hash: &str,
+    ) -> impl Future<Output = anyhow::Result<Option<TranslationHashMatch>>> + Send;
 }
 
 /// Represents a match found when looking up an architecture by hash.
@@ -63,6 +69,13 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
 pub struct ArchitectureHashMatch {
     /// The architecture name (e.g., "amd64", "arm64")
     pub architecture: String,
+    /// Whether the hash matched the compressed (.gz) variant
+    pub compressed: bool,
+}
+
+/// Represents a match found when looking up the Translation-en file by hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationHashMatch {
     /// Whether the hash matched the compressed (.gz) variant
     pub compressed: bool,
 }
@@ -109,6 +122,12 @@ mockall::mock! {
             &self,
             hash: &str,
         ) -> impl Future<Output = anyhow::Result<Option<ArchitectureHashMatch>>> + Send;
+
+        /// Find the Translation-en file by hash (SHA256), plain or compressed.
+        fn find_translation_by_hash(
+            &self,
+            hash: &str,
+        ) -> impl Future<Output = anyhow::Result<Option<TranslationHashMatch>>> + Send;
     }
 }
 

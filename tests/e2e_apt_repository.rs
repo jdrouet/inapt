@@ -176,6 +176,9 @@ port = {}
 [pgp_cipher]
 private_key_path = "/app/private-key.pem"
 
+[rsa_signer]
+private_key_path = "/app/rsa-private-key.pem"
+
 [sqlite]
 path = "/tmp/inapt.db"
 
@@ -262,6 +265,7 @@ async fn start_inapt_container(
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
+    let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
     let config_content = create_test_config(3000);
 
@@ -293,6 +297,10 @@ async fn start_inapt_container(
             format!(
                 "{}:/app/public-key.pem:ro",
                 public_key_path.to_string_lossy()
+            ),
+            format!(
+                "{}:/app/rsa-private-key.pem:ro",
+                rsa_private_key_path.to_string_lossy()
             ),
         ]),
         network_mode: Some(network_name.to_string()),
@@ -393,7 +401,7 @@ cat /etc/apt/sources.list.d/inapt.list
 
 # Run apt-get update
 echo "Verifying signed repository (no trusted=yes)..."
-apt-get update 2>&1
+apt-get update --error-on=any -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/inapt.list -o Dir::Etc::sourceparts=- 2>&1
 
 # Verify the inapt repository was accessed by checking if packages are available
 echo "Checking available packages from inapt..."
@@ -487,6 +495,9 @@ echo "=== APT client test completed ==="
 
     if exit_code != 0 {
         bail!("apt-get update failed with exit code {}", exit_code);
+    }
+    if logs.contains("Conflicting distribution") {
+        bail!("apt-get update reported a conflicting distribution");
     }
 
     // Verify the logs contain expected output
@@ -762,8 +773,28 @@ else
     echo "No SHA256 hashes found in Release file (repository might be empty)"
 fi
 
+TRANSLATION_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en$" | head -1 | awk '{{print $1}}')
+if [ -n "$TRANSLATION_HASH" ]; then
+    echo "Found Translation-en hash: $TRANSLATION_HASH"
+    TRANSLATION_URL="http://{}:3000/dists/stable/main/i18n/by-hash/SHA256/$TRANSLATION_HASH"
+    HTTP_CODE=$(curl -s -o /tmp/translation-en -w "%{{http_code}}" "$TRANSLATION_URL")
+    if [ "$HTTP_CODE" != "200" ]; then
+        echo "FAILURE: Translation-en by-hash endpoint returned $HTTP_CODE"
+        exit 1
+    fi
+    ACTUAL_HASH=$(sha256sum /tmp/translation-en | awk '{{print $1}}')
+    if [ "$ACTUAL_HASH" != "$TRANSLATION_HASH" ]; then
+        echo "FAILURE: Translation-en by-hash body hashes to $ACTUAL_HASH, Release lists $TRANSLATION_HASH"
+        exit 1
+    fi
+    echo "SUCCESS: Translation-en by-hash endpoint returned matching content!"
+else
+    echo "No Translation-en entry found in Release file (repository might be empty)"
+fi
+
 echo "=== By-hash verification test completed ==="
 "#,
+        inapt_hostname,
         inapt_hostname,
         inapt_hostname,
         inapt_hostname,

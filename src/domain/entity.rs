@@ -39,7 +39,9 @@ impl<'a> std::fmt::Display for SerializedPackageMetadata<'a> {
         writeln!(f, "Architecture: {}", ctrl.architecture)?;
         writeln!(f, "Maintainer: {}", ctrl.maintainer)?;
         write_multiline(f, "Description", &ctrl.description)?;
-        for (name, values) in ctrl.others.iter() {
+        let mut others: Vec<_> = ctrl.others.iter().collect();
+        others.sort_unstable_by_key(|(name, _)| *name);
+        for (name, values) in others {
             write_multiline(f, name, values)?;
         }
         if let Some(first) = ctrl.package.chars().next() {
@@ -370,5 +372,75 @@ impl<'a> std::fmt::Display for SerializedApkIndexEntry<'a> {
             writeln!(f, "p:{}", meta.provides.join(" "))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_serialize_other_fields_in_alphabetical_order() {
+        let others = [
+            "Suggests",
+            "Depends",
+            "Installed-Size",
+            "Homepage",
+            "Recommends",
+            "Conflicts",
+            "Breaks",
+            "Provides",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), vec![format!("{name}-value")]))
+        .collect::<HashMap<_, _>>();
+        let package = Package {
+            metadata: PackageMetadata {
+                control: PackageControl {
+                    package: "pkg".to_string(),
+                    version: "1.0.0".to_string(),
+                    section: Some("utils".to_string()),
+                    priority: "optional".to_string(),
+                    architecture: "amd64".to_string(),
+                    maintainer: "Test <test@example.com>".to_string(),
+                    description: vec!["A test package".to_string()],
+                    others,
+                },
+                file: FileMetadata {
+                    size: 1024,
+                    sha256: "abc".to_string(),
+                },
+            },
+            asset: DebAsset {
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                release_id: 1,
+                asset_id: 1,
+                filename: "pkg_1.0.0_amd64.deb".to_string(),
+                url: "https://example.com/pkg.deb".to_string(),
+                size: 1024,
+                sha256: None,
+            },
+        };
+
+        let expected = "Package: pkg\n\
+Version: 1.0.0\n\
+Section: utils\n\
+Priority: optional\n\
+Architecture: amd64\n\
+Maintainer: Test <test@example.com>\n\
+Description: A test package\n\
+Breaks: Breaks-value\n\
+Conflicts: Conflicts-value\n\
+Depends: Depends-value\n\
+Homepage: Homepage-value\n\
+Installed-Size: Installed-Size-value\n\
+Provides: Provides-value\n\
+Recommends: Recommends-value\n\
+Suggests: Suggests-value\n\
+Filename: pool/main/p/pkg/pkg_1.0.0_amd64.deb\n\
+Size: 1024\n\
+SHA256: abc\n";
+        assert_eq!(package.serialize().to_string(), expected);
     }
 }
