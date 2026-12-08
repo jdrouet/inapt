@@ -2,7 +2,7 @@
 
 inapt serves an APT repository and an APK repository over HTTP. Every route uses the `GET` method. axum also answers `HEAD` on `GET` routes, with the body removed. The server serves one APT suite, `stable`: the suite is part of each `/dists/stable/...` path, and no other suite name is routed (tracked in [#166](https://github.com/jdrouet/inapt/issues/166)).
 
-Error responses carry a short plain-text body, `Content-Type: text/plain; charset=utf-8`, unless a route says otherwise.
+Error responses carry a short plain-text body, `Content-Type: text/plain; charset=utf-8`, unless a route says otherwise. axum also returns `405 Method Not Allowed` (empty body, `Allow: GET,HEAD`) for a method other than GET or HEAD on a registered path, and `400 Bad Request` with a plain-text message when a path parameter does not decode to valid UTF-8.
 
 ## Summary
 
@@ -36,7 +36,7 @@ All APT metadata comes from the latest stored release. The server rebuilds it af
 
 ### GET /dists/stable/Release
 
-Returns the release metadata as a Debian control document (`Origin`, `Label`, `Suite`, `Version`, `Codename`, `Components`, `Date`, `Acquire-By-Hash: yes`, `Description`, then `MD5Sum` and `SHA256` sections). The `Origin`, `Label`, `Suite`, `Version`, `Codename` and `Description` values come from configuration, so the `Suite:` field can differ from the `stable` in the path. The checksum sections list `main/binary-{arch}/Packages`, `main/binary-{arch}/Packages.gz`, `main/i18n/Translation-en` and `main/i18n/Translation-en.gz` for each architecture.
+Returns the release metadata as a Debian control document (`Origin`, `Label`, `Suite`, `Version`, `Codename`, `Components`, `Date`, `Acquire-By-Hash: yes`, `Description`, then `MD5Sum` and `SHA256` sections). The `Origin`, `Label`, `Suite`, `Version`, `Codename` and `Description` values come from configuration, so the `Suite:` field can differ from the `stable` in the path. The checksum sections list `main/binary-{arch}/Packages` and `main/binary-{arch}/Packages.gz` for each architecture, then one repository-wide pair, `main/i18n/Translation-en` and `main/i18n/Translation-en.gz`.
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8` (axum default for a `String` body).
 - `404 Not Found`, body `release not found`: no release is stored yet.
@@ -113,7 +113,7 @@ Only English (`en`) has content: package descriptions for all architectures, one
 | `Translation-{lang}` | `text/plain` (no charset) | Descriptions for `en`; empty for any other language. |
 | `Translation-{lang}.gz` | `application/gzip` | Gzip of the descriptions for `en`; a fixed empty gzip stream for any other language, and for `en` when there are no descriptions. |
 | `Translation-{lang}.bz2` | `application/x-bzip2` | A fixed empty bzip2 stream for every language, including `en`. |
-| `Translation-{lang}.xz` | `application/x-xz` | A fixed empty xz stream for every language, including `en`. |
+| `Translation-{lang}.xz` | `application/x-xz` | A fixed 21-byte payload for every language, including `en`. It starts with the xz magic number but is not a valid xz stream (`xz -t` reports corrupt data), so a client that decompresses it gets an error despite the `200 OK`. |
 
 - `404 Not Found`, body `Invalid translation filename`: `filename` does not start with `Translation-`.
 - `500 Internal Server Error`, body `unable to fetch translation file` or `unable to compress translation file`.
@@ -130,7 +130,7 @@ Path parameters:
 
 Redirects the client to the GitHub release asset.
 
-- `308 Permanent Redirect`. `Location` is the asset download URL on GitHub. No body.
+- `308 Permanent Redirect`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
 - `404 Not Found`, body `package not found`: no stored package has this name and file name.
 - `500 Internal Server Error`, body `ooops`: the lookup failed.
 
@@ -158,11 +158,11 @@ Path parameters:
 
 Redirects the client to the GitHub release asset.
 
-- `302 Found`. `Location` is the asset download URL on GitHub. No body.
+- `302 Found`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
 - `404 Not Found`, body `package not found`: no stored package matches `arch` and `filename`.
 - `500 Internal Server Error`, body `unable to fetch APK package`.
 
-The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` returns `404` with the body `package not found`, not axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it. The 302 status is tracked with the 308 above in [#165](https://github.com/jdrouet/inapt/issues/165).
+The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` gets the same responses as an APK download: normally `404` with the body `package not found`, or the `500` above if the lookup fails. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it. The 302 status is tracked with the 308 above in [#165](https://github.com/jdrouet/inapt/issues/165).
 
 ## Unmatched paths
 
