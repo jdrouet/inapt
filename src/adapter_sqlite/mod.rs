@@ -1628,6 +1628,21 @@ mod tests {
         }
     }
 
+    async fn is_scanned(storage: &SqliteStorage, kind: ReleaseKind) -> bool {
+        storage
+            .filter_scanned_releases(
+                kind,
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".into(),
+                    repo_name: "repo".into(),
+                    release_id: 1,
+                }],
+            )
+            .await
+            .unwrap()
+            .contains(&1)
+    }
+
     #[tokio::test]
     async fn should_retry_deb_release_when_download_failed() {
         let storage = create_test_storage().await;
@@ -1656,18 +1671,7 @@ mod tests {
             "failed download must fail the sync"
         );
         assert!(
-            !storage
-                .filter_scanned_releases(
-                    ReleaseKind::Deb,
-                    &[ReleaseIdentifier {
-                        repo_owner: "owner".into(),
-                        repo_name: "repo".into(),
-                        release_id: 1,
-                    }],
-                )
-                .await
-                .unwrap()
-                .contains(&1),
+            !is_scanned(&storage, ReleaseKind::Deb).await,
             "deb release marked scanned after failed download"
         );
 
@@ -1688,18 +1692,7 @@ mod tests {
             "deb release not retried after failed download"
         );
         assert!(
-            storage
-                .filter_scanned_releases(
-                    ReleaseKind::Deb,
-                    &[ReleaseIdentifier {
-                        repo_owner: "owner".into(),
-                        repo_name: "repo".into(),
-                        release_id: 1,
-                    }],
-                )
-                .await
-                .unwrap()
-                .contains(&1),
+            is_scanned(&storage, ReleaseKind::Deb).await,
             "deb release not marked scanned after successful retry"
         );
 
@@ -1744,18 +1737,7 @@ mod tests {
             "failed download must fail the sync"
         );
         assert!(
-            !storage
-                .filter_scanned_releases(
-                    ReleaseKind::Apk,
-                    &[ReleaseIdentifier {
-                        repo_owner: "owner".into(),
-                        repo_name: "repo".into(),
-                        release_id: 1,
-                    }],
-                )
-                .await
-                .unwrap()
-                .contains(&1),
+            !is_scanned(&storage, ReleaseKind::Apk).await,
             "apk release marked scanned after failed download"
         );
 
@@ -1780,18 +1762,7 @@ mod tests {
             "apk release not retried after failed download"
         );
         assert!(
-            storage
-                .filter_scanned_releases(
-                    ReleaseKind::Apk,
-                    &[ReleaseIdentifier {
-                        repo_owner: "owner".into(),
-                        repo_name: "repo".into(),
-                        release_id: 1,
-                    }],
-                )
-                .await
-                .unwrap()
-                .contains(&1),
+            is_scanned(&storage, ReleaseKind::Apk).await,
             "apk release not marked scanned after successful retry"
         );
 
