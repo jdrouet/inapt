@@ -32,11 +32,13 @@ A minimal repository proxy written in Rust. It serves an APT repository (Debian/
 
 ```bash
 mkdir -p resources
-cargo run --bin inapt-genkey > inapt-keys.asc
+cargo run --bin inapt-genkey -- --user-id "Your Name <you@example.com>" > inapt-keys.asc
 sed -n '/BEGIN PGP PUBLIC KEY BLOCK/,/END PGP PUBLIC KEY BLOCK/p' inapt-keys.asc > public-key.asc
 sed -n '/BEGIN PGP PRIVATE KEY BLOCK/,/END PGP PRIVATE KEY BLOCK/p' inapt-keys.asc > resources/private-key.pem
 rm inapt-keys.asc
 ```
+
+`--user-id` sets the key's OpenPGP user ID, which APT users see as the repository signer. The key gets `inapt <inapt@localhost>` when you omit the flag.
 
 If you skip this, inapt generates the PGP key at startup when no file exists at `pgp_cipher.private_key_path`, and writes the armored public key to `<private_key_path>.pub` (`resources/private-key.pem.pub` with the config in step 2). Startup fails if that `.pub` file already exists. Move or delete it.
 
