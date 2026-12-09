@@ -12,10 +12,11 @@ use anyhow::{Context, Result, bail, ensure};
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
-    CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
-    WaitContainerOptions,
+    CreateContainerOptions, DownloadFromContainerOptionsBuilder, LogsOptions,
+    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
 use futures::StreamExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -37,7 +38,7 @@ async fn start_inapt_container(
     test_name: &str,
     repository: &str,
     github_extra: &str,
-    private_key_path: &Path,
+    private_key_path: Option<&Path>,
 ) -> Result<(String, TempDir)> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let public_key_path = project_root.join("resources/public-key.pem");
@@ -67,22 +68,26 @@ async fn start_inapt_container(
         )
         .await;
 
+    let mut binds = vec![
+        format!("{}:/app/config.toml:ro", config_path.to_string_lossy()),
+        format!(
+            "{}:/app/public-key.pem:ro",
+            public_key_path.to_string_lossy()
+        ),
+        format!(
+            "{}:/app/rsa-private-key.pem:ro",
+            rsa_private_key_path.to_string_lossy()
+        ),
+    ];
+    // Without a mounted key, the server generates its own.
+    if let Some(private_key_path) = private_key_path {
+        binds.push(format!(
+            "{}:/app/private-key.pem:ro",
+            private_key_path.to_string_lossy()
+        ));
+    }
     let host_config = HostConfig {
-        binds: Some(vec![
-            format!("{}:/app/config.toml:ro", config_path.to_string_lossy()),
-            format!(
-                "{}:/app/private-key.pem:ro",
-                private_key_path.to_string_lossy()
-            ),
-            format!(
-                "{}:/app/public-key.pem:ro",
-                public_key_path.to_string_lossy()
-            ),
-            format!(
-                "{}:/app/rsa-private-key.pem:ro",
-                rsa_private_key_path.to_string_lossy()
-            ),
-        ]),
+        binds: Some(binds),
         network_mode: Some(network_name.to_string()),
         ..Default::default()
     };
@@ -320,7 +325,7 @@ async fn test_apt_get_update_against_inapt_repository() {
             test_name,
             "jdrouet/inapt",
             "",
-            &resources.join("private-key.pem"),
+            Some(&resources.join("private-key.pem")),
         )
         .await?;
         config_dir = Some(dir);
@@ -378,7 +383,7 @@ async fn test_apt_get_update_with_by_hash() {
             test_name,
             "jdrouet/inapt",
             "",
-            &private_key,
+            Some(&private_key),
         )
         .await?;
         config_dir = Some(dir);
@@ -749,7 +754,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             test_name,
             "does-not/exist",
             "timeout = 10\nmax_retry = 0",
-            &private_key,
+            Some(&private_key),
         )
         .await?;
         config_dir = Some(dir);
@@ -778,4 +783,87 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     result
         .and(cleanup_result)
         .expect("E2E fresh-install test failed");
+}
+
+/// Reads a single file out of a container; Docker returns it wrapped in a tar archive.
+async fn read_container_file(docker: &Docker, container_id: &str, path: &str) -> Result<Vec<u8>> {
+    let options = DownloadFromContainerOptionsBuilder::default()
+        .path(path)
+        .build();
+    let mut stream = docker.download_from_container(container_id, Some(options));
+    let mut buf = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        buf.extend_from_slice(&chunk?);
+    }
+    let mut archive = tar::Archive::new(buf.as_slice());
+    let Some(entry) = archive.entries()?.next() else {
+        bail!("{path} download contained no file");
+    };
+    let mut content = Vec::new();
+    entry?.read_to_end(&mut content)?;
+    ensure!(!content.is_empty(), "{path} in the container is empty");
+    Ok(content)
+}
+
+#[tokio::test]
+async fn test_apt_get_update_with_server_generated_key() {
+    let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
+    let test_name = &format!("generated-key-{}", std::process::id());
+
+    let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
+
+    let result = async {
+        build_inapt_image(&docker, test_name).await?;
+        pull_image(&docker, DEBIAN_IMAGE).await?;
+
+        let net_id = setup_network(&docker, test_name).await?;
+
+        let server_hostname = format!("inapt-e2e-server-{}", test_name);
+        let (container_id, dir) = start_inapt_container(
+            &docker,
+            &net_id,
+            test_name,
+            "does-not/exist",
+            "timeout = 10\nmax_retry = 0",
+            None,
+        )
+        .await?;
+        config_dir = Some(dir);
+        inapt_container_id = Some(container_id.clone());
+
+        wait_for_log(&docker, &container_id, "generated PGP public key").await?;
+        wait_for_log(&docker, &container_id, "apt synchro failed").await?;
+
+        let public_key =
+            read_container_file(&docker, &container_id, "/app/private-key.pem.pub").await?;
+        ensure!(
+            public_key.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+            "published key is not an armored public key"
+        );
+        let keys = tempfile::tempdir()?;
+        let public_key_path = keys.path().join("server.asc");
+        std::fs::write(&public_key_path, public_key)?;
+
+        let checks = empty_release_checks(&server_hostname);
+        run_apt_client_test(
+            &docker,
+            &net_id,
+            &server_hostname,
+            test_name,
+            &checks,
+            &public_key_path,
+        )
+        .await?;
+
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    drop(config_dir);
+
+    result
+        .and(cleanup_result)
+        .expect("E2E generated-key test failed");
 }
