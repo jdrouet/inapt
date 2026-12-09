@@ -216,6 +216,23 @@ When adding new features:
 6. Push to your fork
 7. Open a Pull Request
 
+### GitHub Actions
+
+Pin every action in `.github/workflows/` to a full commit SHA, with the tag it resolves to as a comment on the same line:
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+```
+
+Dependabot checks the actions weekly and updates the SHA and the comment together. It updates the comment only when the comment is on the same line ([Dependabot docs](https://docs.github.com/en/code-security/dependabot/ecosystems-supported-by-dependabot/supported-ecosystems-and-repositories)).
+
+`dtolnay/rust-toolchain` publishes no versioned releases, only a `v1` tag that its maintainer moves to a newer commit from time to time. Dependabot handles that pin differently:
+
+- While the pinned SHA is still the `v1` commit, Dependabot opens no PR, even when `master` has newer commits.
+- When `v1` moves, the pinned SHA loses its tag. Dependabot then opens a PR that bumps it to the latest commit on `master` and keeps the `# v1` comment. That commit can be ahead of `v1`.
+
+When you review that PR, check the commit it targets. If it is ahead of `v1`, replace it with the commit `v1` points to, which `git ls-remote https://github.com/dtolnay/rust-toolchain refs/tags/v1` prints. A pin on an untagged commit gets a Dependabot PR for every new `master` commit.
+
 ### Commit Message Format
 
 Use conventional commits:
