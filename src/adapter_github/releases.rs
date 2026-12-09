@@ -2,7 +2,11 @@ use crate::adapter_github::entity::Repository;
 
 impl super::Client {
     /// Download a remote asset to a temporary file by URL.
-    async fn download_asset(&self, url: &str) -> anyhow::Result<Option<temp_file::TempFile>> {
+    async fn download_asset(
+        &self,
+        url: &str,
+        size: u64,
+    ) -> anyhow::Result<Option<temp_file::TempFile>> {
         use futures::StreamExt;
 
         let file = temp_file::empty();
@@ -22,9 +26,15 @@ impl super::Client {
         }
         let mut byte_stream = response.error_for_status()?.bytes_stream();
         tracing::info!("downloading file");
+        let mut written = 0;
         while let Some(item) = byte_stream.next().await {
-            tokio::io::copy(&mut item?.as_ref(), &mut tmp_file).await?;
+            written += tokio::io::copy(&mut item?.as_ref(), &mut tmp_file).await?;
         }
+        // The body length differs from GitHub's asset size: fail so the next sync retries.
+        anyhow::ensure!(
+            written == size,
+            "downloaded {written} bytes, expected {size}"
+        );
         tracing::info!("download complete");
 
         Ok(Some(file))
@@ -43,7 +53,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         &self,
         asset: &crate::domain::entity::DebAsset,
     ) -> anyhow::Result<Option<temp_file::TempFile>> {
-        self.download_asset(&asset.url).await
+        self.download_asset(&asset.url, asset.size).await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -88,7 +98,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         &self,
         asset: &crate::domain::entity::ApkAsset,
     ) -> anyhow::Result<Option<temp_file::TempFile>> {
-        self.download_asset(&asset.url).await
+        self.download_asset(&asset.url, asset.size).await
     }
 
     #[tracing::instrument(skip(self), err(Debug))]
@@ -276,6 +286,54 @@ mod tests {
                 "{path} download must not be skipped"
             );
         }
+    }
+
+    async fn three_bytes() -> &'static str {
+        "abc"
+    }
+
+    #[tokio::test]
+    async fn should_fail_when_asset_download_size_differs() {
+        use crate::domain::entity::{ApkAsset, DebAsset};
+
+        let client = client_for(Router::new().fallback(three_bytes)).await;
+        let url = format!("{}/asset", client.base_url);
+        let deb = |size| DebAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 1,
+            filename: "a.deb".into(),
+            url: url.clone(),
+            size,
+            sha256: None,
+        };
+        let apk = ApkAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 2,
+            filename: "a.apk".into(),
+            url: url.clone(),
+            size: 4,
+            sha256: None,
+        };
+        assert!(
+            client.fetch_deb(&deb(4)).await.is_err(),
+            "short deb download was accepted"
+        );
+        assert!(
+            client.fetch_apk(&apk).await.is_err(),
+            "short apk download was accepted"
+        );
+        assert!(
+            client.fetch_deb(&deb(2)).await.is_err(),
+            "oversized deb download was accepted"
+        );
+        assert!(
+            client.fetch_deb(&deb(3)).await.unwrap().is_some(),
+            "matching deb download was rejected"
+        );
     }
 
     #[tokio::test]
