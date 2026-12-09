@@ -138,7 +138,7 @@ On the Alpine client, as root, trust the key and add the repository:
 
 ```sh
 # Trust the key. The file name must equal rsa_signer.key_name (default: inapt.rsa.pub).
-# For a generated key, copy the .pub file under that name instead of inapt.rsa.pub.
+# For a generated key, copy resources/rsa-private-key.pem.pub here instead, under the same name.
 cp inapt.rsa.pub /etc/apk/keys/inapt.rsa.pub
 
 # Add the repository: the server root URL, with no path
