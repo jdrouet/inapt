@@ -26,6 +26,16 @@ fn remove_files(paths: &[&Path], err: anyhow::Error) -> anyhow::Error {
         })
 }
 
+fn write_private_key(mut output: impl Write, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    let written = output
+        .write_all(content)
+        .and_then(|()| output.flush())
+        .with_context(|| format!("unable to write PGP private key file {}", path.display()));
+    drop(output);
+    // A partial key would block the next start.
+    written.map_err(|err| remove_files(&[path], err))
+}
+
 #[derive(serde::Deserialize)]
 pub struct Config {
     private_key_path: PathBuf,
@@ -57,21 +67,24 @@ impl Config {
             .add_storage_encryption_subkey()
             .generate()?;
 
+        let mut private_armored = Vec::new();
+        cert.as_tsk()
+            .armored()
+            .serialize(&mut private_armored)
+            .context("unable to serialize PGP private key")?;
+
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // Owner-only: the key signs the repository. umask can only clear bits, so the file is at most 0600.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut output = options.open(&self.private_key_path).with_context(|| {
+        let output = options.open(&self.private_key_path).with_context(|| {
             format!(
                 "unable to create PGP private key file {}",
                 self.private_key_path.display()
             )
         })?;
-        cert.as_tsk().armored().serialize(&mut output)?;
-        output
-            .flush()
-            .context("unable to flush private key content")?;
+        write_private_key(output, &self.private_key_path, &private_armored)?;
 
         let mut public_file = match std::fs::OpenOptions::new()
             .write(true)
@@ -290,6 +303,42 @@ mod tests {
             |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&key_path), 0o600);
         assert_eq!(mode(&pub_path), mode(&control_path));
+    }
+
+    struct FailingWriter {
+        fail_write: bool,
+    }
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                Err(std::io::Error::other("write failed"))
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("flush failed"))
+        }
+    }
+
+    #[test]
+    fn should_remove_private_key_when_write_or_flush_fails() {
+        for fail_write in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("key.asc");
+            std::fs::write(&key_path, b"placeholder").unwrap();
+
+            let err = super::write_private_key(FailingWriter { fail_write }, &key_path, b"partial")
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains(&key_path.display().to_string()));
+            assert!(!key_path.exists(), "fail_write={fail_write}");
+            assert!(config(&key_path).build().is_ok());
+            assert!(key_path.exists());
+            assert!(key_path.with_added_extension("pub").exists());
+        }
     }
 
     #[cfg(unix)]

@@ -23,6 +23,16 @@ fn remove_files(paths: &[&Path], err: anyhow::Error) -> anyhow::Error {
         })
 }
 
+fn write_private_key(mut output: impl Write, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    let written = output
+        .write_all(content)
+        .and_then(|()| output.flush())
+        .with_context(|| format!("unable to write RSA private key file {}", path.display()));
+    drop(output);
+    // A partial key would block the next start.
+    written.map_err(|err| remove_files(&[path], err))
+}
+
 #[derive(serde::Deserialize)]
 pub struct Config {
     private_key_path: PathBuf,
@@ -61,18 +71,13 @@ impl Config {
         // Owner-only: the key signs the repository. umask can only clear bits, so the file is at most 0600.
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut output = options.open(&self.private_key_path).with_context(|| {
+        let output = options.open(&self.private_key_path).with_context(|| {
             format!(
                 "unable to create RSA private key file {}",
                 self.private_key_path.display()
             )
         })?;
-        output
-            .write_all(pem.as_bytes())
-            .context("unable to write RSA private key")?;
-        output
-            .flush()
-            .context("unable to flush RSA private key content")?;
+        write_private_key(output, &self.private_key_path, pem.as_bytes())?;
 
         let mut public_file = match std::fs::OpenOptions::new()
             .write(true)
@@ -200,6 +205,39 @@ mod tests {
         assert!(format!("{err:#}").contains("already exists"));
         assert_eq!(std::fs::read(&pub_path).unwrap(), b"sentinel");
         assert!(!key_path.exists());
+    }
+
+    struct FailingWriter {
+        fail_write: bool,
+    }
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_write {
+                Err(std::io::Error::other("write failed"))
+            } else {
+                Ok(buf.len())
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::Error::other("flush failed"))
+        }
+    }
+
+    #[test]
+    fn should_remove_private_key_when_write_or_flush_fails() {
+        for fail_write in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("key.pem");
+            std::fs::write(&key_path, b"placeholder").unwrap();
+
+            let err = super::write_private_key(FailingWriter { fail_write }, &key_path, b"partial")
+                .unwrap_err();
+
+            assert!(format!("{err:#}").contains(&key_path.display().to_string()));
+            assert!(!key_path.exists(), "fail_write={fail_write}");
+        }
     }
 
     #[test]
