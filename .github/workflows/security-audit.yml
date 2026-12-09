@@ -8,9 +8,16 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/audit.toml"
+      - ".github/workflows/security-audit.yml"
 
 jobs:
   security_audit:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     # audit-check publishes its findings as a commit check, which the
     # read-only default token cannot create.
@@ -22,3 +29,27 @@ jobs:
       - uses: rustsec/audit-check@v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  security_audit_pr:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: run cargo audit
+        # Advisories are reported, never enforced, on PRs. cargo audit exits 1
+        # both for findings and for setup errors, so fail only without a report.
+        run: |
+          cargo audit --json --file Cargo.lock > audit.json || true
+          jq -e .vulnerabilities audit.json > /dev/null
+          jq -r '(.vulnerabilities.list[], .warnings[][]) | "\(.advisory.id // .kind) \(.package.name) \(.package.version): \(.advisory.title // .kind)"' audit.json > findings.txt
+          sed 's/^/::warning title=cargo audit::/' findings.txt
+          echo "### cargo audit: $(wc -l < findings.txt) finding(s)" >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/- /' findings.txt >> "$GITHUB_STEP_SUMMARY"
