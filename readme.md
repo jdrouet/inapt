@@ -38,7 +38,9 @@ sed -n '/BEGIN PGP PRIVATE KEY BLOCK/,/END PGP PRIVATE KEY BLOCK/p' inapt-keys.a
 rm inapt-keys.asc
 ```
 
-The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup. The parent directory must already exist. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
+If you skip this, inapt generates the PGP key at startup when no file exists at `pgp_cipher.private_key_path`, and writes the armored public key to `<private_key_path>.pub` (`resources/private-key.pem.pub` with the config in step 2). Startup fails if that `.pub` file already exists. Move or delete it.
+
+The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup and writes the public key as SPKI PEM to `<private_key_path>.pub` (`resources/rsa-private-key.pem.pub`). As with the PGP key, startup fails if that `.pub` file already exists, and nothing is written when the private key already exists. The parent directory must already exist. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
 
 Keep this file. If it is lost, inapt generates a new key at the next startup, and every Alpine client must then trust the new public key.
 
@@ -100,7 +102,7 @@ The proxy listens on `0.0.0.0:3000` by default.
 
 ### 4. Configure APT client
 
-inapt does not serve the APT public key over HTTP, so you must copy `public-key.asc` from step 1 to each client. On the client, trust the key and add the repository:
+inapt does not serve the APT public key over HTTP, so you must copy `public-key.asc` from step 1 to each client. If inapt generated the key, copy `resources/private-key.pem.pub` instead and install it under the same `.asc` name, as in the first command below. On the client, trust the key and add the repository:
 
 ```bash
 # Trust the key. apt reads an ASCII-armored key when the file name ends in .asc
@@ -124,7 +126,7 @@ echo "deb [trusted=yes] http://localhost:3000 stable main" | \
 
 ### 5. Configure APK (Alpine) client
 
-inapt does not serve the APK public key over HTTP, so you must copy it to each client. On the server, export the public key from the APK signing key in the PEM format that apk reads:
+inapt does not serve the APK public key over HTTP, so you must copy it to each client. On the server, export the public key from the APK signing key in the PEM format that apk reads. If inapt generated the key, copy `resources/rsa-private-key.pem.pub` to the client and skip this command. For a supplied key, run:
 
 ```bash
 openssl rsa -in resources/rsa-private-key.pem -pubout -out inapt.rsa.pub
@@ -135,7 +137,8 @@ These steps are tested on Alpine 3.21, the version the end-to-end tests use.
 On the Alpine client, as root, trust the key and add the repository:
 
 ```sh
-# Trust the key. The file name must equal rsa_signer.key_name (default: inapt.rsa.pub)
+# Trust the key. The file name must equal rsa_signer.key_name (default: inapt.rsa.pub).
+# For a generated key, copy resources/rsa-private-key.pem.pub here instead, under the same name.
 cp inapt.rsa.pub /etc/apk/keys/inapt.rsa.pub
 
 # Add the repository: the server root URL, with no path
