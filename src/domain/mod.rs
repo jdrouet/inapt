@@ -2002,7 +2002,6 @@ SHA256:
             package_store: mock_package_store,
         };
 
-        // This test will fail until we implement incremental sync
         let _result = AptRepositoryWriter::synchronize(&service).await;
     }
 
