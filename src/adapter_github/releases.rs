@@ -48,7 +48,7 @@ impl super::Client {
 }
 
 impl crate::domain::prelude::PackageSource for super::Client {
-    #[tracing::instrument(skip_all, fields(filename = asset.filename), err(Debug))]
+    #[tracing::instrument(skip_all, fields(filename = asset.filename))]
     async fn fetch_deb(
         &self,
         asset: &crate::domain::entity::DebAsset,
@@ -56,7 +56,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         self.download_asset(&asset.url, asset.size).await
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip(self))]
     async fn stream_releases_with_assets(
         &self,
         repo: &str,
@@ -93,7 +93,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         Ok(result)
     }
 
-    #[tracing::instrument(skip_all, fields(filename = asset.filename), err(Debug))]
+    #[tracing::instrument(skip_all, fields(filename = asset.filename))]
     async fn fetch_apk(
         &self,
         asset: &crate::domain::entity::ApkAsset,
@@ -101,7 +101,7 @@ impl crate::domain::prelude::PackageSource for super::Client {
         self.download_asset(&asset.url, asset.size).await
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip(self))]
     async fn stream_apk_releases_with_assets(
         &self,
         repo: &str,
@@ -368,5 +368,193 @@ mod tests {
         };
         assert!(client.fetch_deb(&deb).await.unwrap().is_none());
         assert!(client.fetch_apk(&apk).await.unwrap().is_none());
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl LogBuffer {
+        fn assert_no_error_line(&self, streaming: &str) {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            assert!(text.contains(streaming), "log capture is broken:\n{text}");
+            let errors = text.lines().filter(|l| l.contains(" ERROR ")).count();
+            assert_eq!(errors, 0, "failure was logged below the worker:\n{text}");
+        }
+    }
+
+    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
+        let logs = LogBuffer::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn bad_repo_config() -> std::sync::Arc<crate::domain::Config> {
+        std::sync::Arc::new(
+            toml::from_str::<crate::domain::Config>(r#"repositories = ["owner/bad"]"#).unwrap(),
+        )
+    }
+
+    fn apk_service(
+        client: crate::adapter_github::Client,
+        tracker: crate::domain::prelude::MockReleaseTracker,
+        store: crate::domain::prelude::MockApkPackageStore,
+    ) -> impl crate::domain::prelude::ApkRepositoryWriter {
+        crate::domain::ApkRepositoryService {
+            config: bad_repo_config(),
+            package_source: client,
+            apk_extractor: crate::domain::prelude::MockApkMetadataExtractor::new(),
+            rsa_signer: crate::domain::prelude::MockRsaSigner::new(),
+            release_tracker: tracker,
+            apk_package_store: store,
+        }
+    }
+
+    fn apt_service(
+        client: crate::adapter_github::Client,
+        tracker: crate::domain::prelude::MockReleaseTracker,
+        mut packages: crate::domain::prelude::MockPackageStore,
+    ) -> impl crate::domain::prelude::AptRepositoryWriter {
+        use crate::domain::prelude::*;
+
+        let mut releases = MockReleaseStore::new();
+        releases
+            .expect_find_latest_release()
+            .returning(|| Box::pin(async { None }));
+        releases
+            .expect_insert_release()
+            .returning(|_| Box::pin(async {}));
+        packages
+            .expect_list_all_packages()
+            .returning(|| Box::pin(async { Ok(vec![]) }));
+        crate::domain::AptRepositoryService {
+            config: bad_repo_config(),
+            clock: std::marker::PhantomData::<chrono::Utc>,
+            package_source: client,
+            release_storage: releases,
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: tracker,
+            package_store: packages,
+        }
+    }
+
+    #[tokio::test]
+    async fn should_log_no_error_when_listing_releases_fails() {
+        use crate::domain::prelude::*;
+
+        let (logs, _guard) = capture_logs();
+        let client = client_for(
+            Router::new()
+                .fallback(|| async { (StatusCode::FORBIDDEN, r#"{"message":"forbidden"}"#) }),
+        )
+        .await;
+        let apk = apk_service(
+            client.clone(),
+            MockReleaseTracker::new(),
+            MockApkPackageStore::new(),
+        );
+        let err = apk.synchronize().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("apk synchronization failed: owner/bad: ")
+                && err.contains("403 Forbidden"),
+            "{err}"
+        );
+        logs.assert_no_error_line("streaming apk releases");
+
+        let (logs, _guard) = capture_logs();
+        let apt = apt_service(client, MockReleaseTracker::new(), MockPackageStore::new());
+        let err = apt.synchronize().await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("synchronization failed: owner/bad: ") && err.contains("403 Forbidden"),
+            "{err}"
+        );
+        logs.assert_no_error_line("streaming releases");
+    }
+
+    fn one_release_with_forbidden_download(ext: &'static str) -> Router {
+        let releases = move |headers: axum::http::HeaderMap, uri: Uri| async move {
+            let host = headers.get("host").unwrap().to_str().unwrap().to_string();
+            if uri
+                .query()
+                .is_some_and(|q| q.split('&').any(|p| p == "page=1"))
+            {
+                format!(
+                    r#"[{{"id":1,"draft":false,"prerelease":false,"assets":[{{"id":1,"name":"a.{ext}","size":1,"browser_download_url":"http://{host}/owner/bad/releases/download/v1/a.{ext}"}}]}}]"#
+                )
+            } else {
+                "[]".to_string()
+            }
+        };
+        Router::new()
+            .route("/repos/owner/bad/releases", axum::routing::get(releases))
+            .fallback(|| async { (StatusCode::FORBIDDEN, "forbidden") })
+    }
+
+    fn unscanned_tracker() -> crate::domain::prelude::MockReleaseTracker {
+        let mut tracker = crate::domain::prelude::MockReleaseTracker::new();
+        tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(Default::default()) }));
+        tracker
+    }
+
+    #[tokio::test]
+    async fn should_log_no_error_when_apk_download_fails() {
+        use crate::domain::prelude::*;
+
+        let (logs, _guard) = capture_logs();
+        let client = client_for(one_release_with_forbidden_download("apk")).await;
+        let mut store = MockApkPackageStore::new();
+        store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| Box::pin(async { Ok(None) }));
+        let err = apk_service(client, unscanned_tracker(), store)
+            .synchronize()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("apk synchronization failed: owner/bad: ")
+                && err.contains("403 Forbidden"),
+            "{err}"
+        );
+        logs.assert_no_error_line("streaming apk releases");
+    }
+
+    #[tokio::test]
+    async fn should_log_no_error_when_deb_download_fails() {
+        use crate::domain::prelude::*;
+
+        let (logs, _guard) = capture_logs();
+        let client = client_for(one_release_with_forbidden_download("deb")).await;
+        let mut store = MockPackageStore::new();
+        store
+            .expect_find_package_by_asset_id()
+            .returning(|_| Box::pin(async { None }));
+        let err = apt_service(client, unscanned_tracker(), store)
+            .synchronize()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("synchronization failed: owner/bad: ") && err.contains("403 Forbidden"),
+            "{err}"
+        );
+        logs.assert_no_error_line("streaming releases");
     }
 }

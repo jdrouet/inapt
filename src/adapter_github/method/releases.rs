@@ -72,9 +72,7 @@ impl<'a> ReleaseStreamer<'a> {
             if let Some(item) = self.cache.pop_front() {
                 return Ok(Some(item));
             }
-            self.fetch_next_page().await.inspect_err(|err| {
-                tracing::error!(error = ?err, "unable to fetch next page");
-            })?;
+            self.fetch_next_page().await?;
         }
         Ok(None)
     }
