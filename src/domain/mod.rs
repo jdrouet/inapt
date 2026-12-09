@@ -2055,7 +2055,7 @@ SHA256:
             package_store: mock_package_store,
         };
 
-        let _result = AptRepositoryWriter::synchronize(&service).await;
+        AptRepositoryWriter::synchronize(&service).await.unwrap();
     }
 
     // find_architecture_by_hash tests
