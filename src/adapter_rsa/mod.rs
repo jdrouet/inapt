@@ -56,12 +56,17 @@ impl Config {
             .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
             .context("unable to encode RSA public key as PEM")?;
 
-        let mut output = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.private_key_path)
-            .context("unable to create RSA private key file")?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Owner-only: the key signs the repository. umask can only clear bits, so the file is at most 0600.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options.open(&self.private_key_path).with_context(|| {
+            format!(
+                "unable to create RSA private key file {}",
+                self.private_key_path.display()
+            )
+        })?;
         output
             .write_all(pem.as_bytes())
             .context("unable to write RSA private key")?;
@@ -162,6 +167,19 @@ mod tests {
             .unwrap();
         assert!(key_path.exists());
         assert_eq!(client.key_name, "test.rsa.pub");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let control_path = dir.path().join("control");
+            std::fs::File::create(&control_path).unwrap();
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+            };
+            assert_eq!(mode(&key_path), 0o600);
+            assert_eq!(mode(&pub_path), mode(&control_path));
+        }
     }
 
     #[test]
@@ -196,6 +214,10 @@ mod tests {
             rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&private_key, rsa::pkcs1::LineEnding::LF)
                 .unwrap();
         std::fs::write(&key_path, pem.as_bytes()).unwrap();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let pub_path = dir.path().join("existing-key.pem.pub");
 
         let config = Config {
@@ -207,5 +229,10 @@ mod tests {
         assert_eq!(client.key_name, "existing.rsa.pub");
         assert!(!pub_path.exists());
         assert_eq!(std::fs::read(&key_path).unwrap(), pem.as_bytes());
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }
