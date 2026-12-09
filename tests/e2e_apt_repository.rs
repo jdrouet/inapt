@@ -551,8 +551,27 @@ else
     echo "No Translation-en entry found in Release file (repository might be empty)"
 fi
 
+GZ_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en\.gz$" | head -1 | awk '{{print $1}}')
+if [ -z "$GZ_HASH" ]; then
+    echo "FAILURE: Release lists no SHA256 entry for main/i18n/Translation-en.gz"
+    exit 1
+fi
+echo "Found Translation-en.gz hash: $GZ_HASH"
+GZ_URL="http://{}:3000/dists/stable/main/i18n/by-hash/SHA256/$GZ_HASH"
+if ! curl -sSf --max-time 30 -o /tmp/translation-en.gz "$GZ_URL"; then
+    echo "FAILURE: fetching $GZ_URL failed"
+    exit 1
+fi
+GZ_ACTUAL=$(sha256sum /tmp/translation-en.gz | awk '{{print $1}}')
+if [ "$GZ_ACTUAL" != "$GZ_HASH" ]; then
+    echo "FAILURE: Translation-en.gz by-hash body hashes to $GZ_ACTUAL, Release lists $GZ_HASH"
+    exit 1
+fi
+echo "SUCCESS: Translation-en.gz by-hash endpoint returned matching content!"
+
 echo "=== By-hash verification test completed ==="
 "#,
+        inapt_hostname,
         inapt_hostname,
         inapt_hostname,
         inapt_hostname,
@@ -673,6 +692,10 @@ echo "=== By-hash verification test completed ==="
 
     if !logs.contains("Acquire-By-Hash is enabled") {
         bail!("by-hash verification did not find Acquire-By-Hash");
+    }
+
+    if !logs.contains("SUCCESS: Translation-en.gz by-hash") {
+        bail!("by-hash verification did not check Translation-en.gz");
     }
 
     Ok(())
