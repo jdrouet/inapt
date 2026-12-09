@@ -145,7 +145,7 @@ fn on_sync_result(failures: &mut u32, has_error: bool, interval: Duration) -> Op
     if has_error {
         *failures = failures.saturating_add(1);
         let wait = retry_delay(*failures, interval);
-        tracing::error!(wait = wait.as_secs(), "synchro failed, retrying later");
+        tracing::warn!(wait = wait.as_secs(), "synchro failed, retrying later");
         Some(wait)
     } else {
         *failures = 0;
@@ -215,5 +215,47 @@ mod tests {
         // An empty string is the body of a `[worker]` section with no `interval` key.
         let config: Config = toml::from_str("").unwrap();
         assert_eq!(config.interval, 43_200);
+    }
+
+    struct FailingSync;
+
+    impl crate::domain::prelude::AptRepositoryWriter for FailingSync {
+        async fn synchronize(&self) -> anyhow::Result<()> {
+            anyhow::bail!("boom")
+        }
+    }
+
+    impl crate::domain::prelude::ApkRepositoryWriter for FailingSync {
+        async fn synchronize(&self) -> anyhow::Result<()> {
+            anyhow::bail!("boom")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn should_log_one_error_per_format_when_a_sync_cycle_fails() {
+        let logs = crate::tracing::testing::capture_logs();
+        let runner = Runner {
+            sighup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap(),
+            apt_repository: FailingSync,
+            apk_repository: FailingSync,
+            interval: INTERVAL,
+        };
+
+        let res = tokio::time::timeout(Duration::from_secs(1), runner.run()).await;
+
+        assert!(res.is_err(), "worker loop exited:\n{}", logs.text());
+        let text = logs.text();
+        let errors: Vec<_> = text.lines().filter(|l| l.contains(" ERROR ")).collect();
+        assert_eq!(errors.len(), 2, "{text}");
+        assert!(
+            errors[0].contains("apt synchro failed") && errors[1].contains("apk synchro failed"),
+            "{text}"
+        );
+        let warns: Vec<_> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warns.len(), 1, "{text}");
+        assert!(
+            warns[0].contains("synchro failed, retrying later") && warns[0].contains("wait=30"),
+            "{text}"
+        );
     }
 }
