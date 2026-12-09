@@ -964,7 +964,9 @@ async fn wait_for_log(docker: &Docker, container_id: &str, needle: &str) -> Resu
 fn generate_key(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     // Read at run time: `cargo check` does not define it at compile time.
     let genkey = std::env::var("CARGO_BIN_EXE_inapt-genkey")?;
-    let output = Command::new(genkey).output()?;
+    let output = Command::new(genkey)
+        .args(["--user-id", "inapt e2e <e2e@localhost>"])
+        .output()?;
     ensure!(
         output.status.success(),
         "inapt-genkey failed: {}",
