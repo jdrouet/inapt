@@ -215,7 +215,11 @@ mockall::mock! {
 
 /// Caches package metadata and assets.
 pub trait ReleaseStore: Send + Sync + 'static {
-    fn insert_release(&self, entry: ReleaseMetadata) -> impl Future<Output = ()> + Send;
+    /// A failed save returns the error and leaves the latest release unchanged.
+    fn insert_release(
+        &self,
+        entry: ReleaseMetadata,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
     fn find_latest_release(&self) -> impl Future<Output = Option<ReleaseMetadata>> + Send;
 }
 
@@ -228,7 +232,8 @@ mockall::mock! {
     }
 
     impl ReleaseStore for ReleaseStore {
-        fn insert_release(&self, entry: ReleaseMetadata) -> impl Future<Output = ()> + Send;
+        fn insert_release(&self, entry: ReleaseMetadata)
+            -> impl Future<Output = anyhow::Result<()>> + Send;
         fn find_latest_release(&self) -> impl Future<Output = Option<ReleaseMetadata>> + Send;
     }
 }
