@@ -159,6 +159,7 @@ mockall::mock! {
 /// Abstracts the source of .deb packages (e.g., GitHub Releases).
 pub trait PackageSource: Send + Sync + 'static {
     /// Download a .deb asset. `None` when the asset is permanently gone (HTTP 404 or 410).
+    /// `Err` when the download fails or its length differs from the asset's `size`.
     fn fetch_deb(
         &self,
         asset: &DebAsset,
@@ -171,6 +172,7 @@ pub trait PackageSource: Send + Sync + 'static {
     ) -> impl Future<Output = anyhow::Result<Vec<ReleaseWithAssets>>> + Send;
 
     /// Download an .apk asset. `None` when the asset is permanently gone (HTTP 404 or 410).
+    /// `Err` when the download fails or its length differs from the asset's `size`.
     fn fetch_apk(
         &self,
         asset: &ApkAsset,
