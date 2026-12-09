@@ -209,4 +209,11 @@ mod tests {
         let interval = Duration::from_secs(10);
         assert_eq!(on_sync_result(&mut failures, true, interval), secs(10));
     }
+
+    #[test]
+    fn should_default_the_interval_to_12_hours_when_it_is_omitted() {
+        // An empty string is the body of a `[worker]` section with no `interval` key.
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.interval, 43_200);
+    }
 }
