@@ -40,7 +40,8 @@ impl Config {
 
     /// Loads the config and returns the dotted paths of unknown fields, in file order.
     pub fn load(path: impl Into<std::path::PathBuf>) -> anyhow::Result<(Self, Vec<String>)> {
-        let content = std::fs::read_to_string(path.into()).context("unable to read file")?;
+        let bytes = std::fs::read(path.into()).context("unable to read file")?;
+        let content = String::from_utf8(bytes).context("config file is not valid UTF-8")?;
         let mut unknown = Vec::new();
         let config = serde_ignored::deserialize(toml::Deserializer::parse(&content)?, |path| {
             unknown.push(path.to_string());
@@ -128,9 +129,9 @@ path = "/tmp/inapt.db"
 interval = 60
 "#;
 
-    fn temp_config(content: &str) -> tempfile::NamedTempFile {
+    fn temp_config(content: impl AsRef<[u8]>) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(content.as_bytes()).unwrap();
+        file.write_all(content.as_ref()).unwrap();
         file
     }
 
@@ -183,15 +184,44 @@ interval = 60
 
     #[test]
     fn should_report_unknown_fields_when_loading() {
-        let file = temp_config(&with_unknown_fields());
+        let file = temp_config(with_unknown_fields());
         let (_, mut unknown) = Config::load(file.path()).unwrap();
         unknown.sort();
         assert_eq!(unknown, ["github.tokn", "storage"]);
     }
 
     #[test]
+    fn should_reject_invalid_utf8_when_loading() {
+        let mut bytes = VALID.as_bytes().to_vec();
+        bytes.extend_from_slice(b"# \xff\n");
+        let file = temp_config(bytes);
+        let err = Config::load(file.path())
+            .err()
+            .expect("invalid UTF-8 was accepted");
+        assert_eq!(err.to_string(), "config file is not valid UTF-8", "{err:#}");
+    }
+
+    #[test]
+    fn should_report_a_read_error_when_the_file_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Config::load(dir.path().join("missing.toml"))
+            .err()
+            .expect("missing file was accepted");
+        assert_eq!(err.to_string(), "unable to read file", "{err:#}");
+        assert!(
+            matches!(
+                err.root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .map(|e| e.kind()),
+                Some(std::io::ErrorKind::NotFound)
+            ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn should_reject_a_zero_worker_interval_when_loading() {
-        let file = temp_config(&VALID.replace("interval = 60", "interval = 0"));
+        let file = temp_config(VALID.replace("interval = 60", "interval = 0"));
         let err = Config::load(file.path())
             .err()
             .expect("zero interval was accepted");
@@ -203,7 +233,7 @@ interval = 60
 
     #[test]
     fn should_warn_once_per_unknown_field_when_loading_from_path() {
-        let file = temp_config(&with_unknown_fields());
+        let file = temp_config(with_unknown_fields());
         let lines = warnings(file.path());
         assert_eq!(lines.len(), 2, "{lines:?}");
         for field in ["github.tokn", "storage"] {
