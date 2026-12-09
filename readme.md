@@ -42,6 +42,15 @@ The APK signing key needs no command. When no file exists at `rsa_signer.private
 
 Keep this file. If it is lost, inapt generates a new key at the next startup, and every Alpine client must then trust the new public key.
 
+To supply your own key, use `inapt-genrsakey`. It prints a PKCS#1 private key followed by the matching public key as SPKI PEM (`-----BEGIN PUBLIC KEY-----`), the format apk reads from `/etc/apk/keys/` and the format the openssl command in step 5 produces. Split the output into two files:
+
+```bash
+cargo run --bin inapt-genrsakey > inapt-rsa.pem
+sed -n '/BEGIN RSA PRIVATE KEY/,/END RSA PRIVATE KEY/p' inapt-rsa.pem > resources/rsa-private-key.pem
+sed -n '/BEGIN PUBLIC KEY/,/END PUBLIC KEY/p' inapt-rsa.pem > inapt.rsa.pub
+rm inapt-rsa.pem
+```
+
 ### 2. Configure
 
 Create a `config.toml` file:
