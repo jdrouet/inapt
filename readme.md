@@ -177,7 +177,7 @@ apk requests the index for the client's own architecture, for example `http://lo
 | `rsa_signer` | `private_key_path` | Path to the APK signing key (RSA, PKCS#1 PEM). Generated at startup if the file is missing | |
 | `rsa_signer` | `key_name` | Key file name that clients store under `/etc/apk/keys/` | `inapt.rsa.pub` |
 | `sqlite` | `path` | SQLite database path | |
-| `worker` | `interval` | Sync interval (seconds) | `43200` (12h) |
+| `worker` | `interval` | Sync interval (seconds), must be greater than 0 | `43200` (12h) |
 
 Send `SIGHUP` to the process to trigger a synchronization immediately (`kill -HUP <pid>`,
 or `docker kill --signal=HUP <container>`). The periodic interval restarts from that point.

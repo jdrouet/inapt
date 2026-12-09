@@ -190,6 +190,18 @@ interval = 60
     }
 
     #[test]
+    fn should_reject_a_zero_worker_interval_when_loading() {
+        let file = temp_config(&VALID.replace("interval = 60", "interval = 0"));
+        let err = Config::load(file.path())
+            .err()
+            .expect("zero interval was accepted");
+        assert!(
+            format!("{err:#}").contains("worker.interval must be greater than 0"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
     fn should_warn_once_per_unknown_field_when_loading_from_path() {
         let file = temp_config(&with_unknown_fields());
         let lines = warnings(file.path());

@@ -4,8 +4,21 @@ use anyhow::Context;
 
 #[derive(serde::Deserialize)]
 pub struct Config {
-    #[serde(default = "Config::default_interval")]
+    #[serde(
+        default = "Config::default_interval",
+        deserialize_with = "positive_interval"
+    )]
     interval: u64,
+}
+
+fn positive_interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let interval = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+    if interval == 0 {
+        return Err(serde::de::Error::custom(
+            "worker.interval must be greater than 0",
+        ));
+    }
+    Ok(interval)
 }
 
 impl Config {
