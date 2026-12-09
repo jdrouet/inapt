@@ -9,7 +9,9 @@ use std::io::Write;
 fn parse(config: &str) -> anyhow::Result<inapt::Config> {
     let mut file = tempfile::NamedTempFile::new()?;
     file.write_all(config.as_bytes())?;
-    inapt::Config::from_path(file.path())
+    let (config, unknown) = inapt::Config::load(file.path())?;
+    anyhow::ensure!(unknown.is_empty(), "unknown config fields: {unknown:?}");
+    Ok(config)
 }
 
 #[test]
