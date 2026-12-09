@@ -13,14 +13,24 @@ jobs:
   release-plz:
     runs-on: ubuntu-latest
     steps:
+      # App token, not GITHUB_TOKEN: events made with GITHUB_TOKEN don't
+      # trigger other workflows, so the release PR would get no checks and
+      # the release tag would not start the package build.
+      - name: generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
       - name: checkout repository
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token }}
       - name: install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: run release-plz
         uses: MarcoIeni/release-plz-action@v0.5
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
