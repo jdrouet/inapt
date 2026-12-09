@@ -258,4 +258,22 @@ mod tests {
         assert_eq!(std::fs::read(&pub_path).unwrap(), b"sentinel");
         assert!(!key_path.exists());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_remove_private_key_when_public_key_cannot_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.asc");
+        let pub_path = dir.path().join("key.asc.pub");
+        let target = dir.path().join("missing");
+        // A dangling symlink passes the exists() pre-check but fails create_new.
+        std::os::unix::fs::symlink(&target, &pub_path).unwrap();
+
+        let result = config(&key_path).build();
+
+        assert!(result.is_err());
+        assert!(!key_path.exists());
+        assert!(std::fs::symlink_metadata(&pub_path).is_ok());
+        assert!(!target.exists());
+    }
 }
