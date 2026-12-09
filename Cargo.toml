@@ -1,6 +1,6 @@
 [package]
 name = "inapt"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 description = "A minimal APT (Debian/Ubuntu) and APK (Alpine) repository proxy written in Rust. Serves signed repository indexes over HTTP, sourcing .deb and .apk packages from GitHub Releases."
 documentation = "https://docs.rs/inapt"

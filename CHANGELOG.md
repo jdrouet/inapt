@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.8](https://github.com/jdrouet/inapt/compare/v0.3.7...v0.3.8) - 2026-12-09
+
+### Added
+
+- *(config)* warn about unknown fields in the config file ([#270](https://github.com/jdrouet/inapt/pull/270))
+- *(genkey)* let users set the key's user ID ([#262](https://github.com/jdrouet/inapt/pull/262))
+- write the public key next to a generated private key ([#258](https://github.com/jdrouet/inapt/pull/258))
+
+### Fixed
+
+- *(config)* say when the config file is not valid UTF-8 ([#305](https://github.com/jdrouet/inapt/pull/305))
+- *(github)* hide the token when the client is debug-printed ([#298](https://github.com/jdrouet/inapt/pull/298))
+- *(sync)* log each GitHub failure once ([#289](https://github.com/jdrouet/inapt/pull/289))
+- *(domain)* name failed repositories in sync errors ([#287](https://github.com/jdrouet/inapt/pull/287))
+- *(github)* fail downloads whose length differs from the asset size ([#285](https://github.com/jdrouet/inapt/pull/285))
+- *(worker)* reject a sync interval of 0 at startup ([#281](https://github.com/jdrouet/inapt/pull/281))
+- *(keys)* write generated private keys with mode 0600 ([#279](https://github.com/jdrouet/inapt/pull/279))
+- *(docker)* make docker compose start a working server ([#256](https://github.com/jdrouet/inapt/pull/256))
+- *(genrsakey)* print the public key as SPKI PEM ([#247](https://github.com/jdrouet/inapt/pull/247))
+- *(e2e)* give each e2e test its own image tag and docker names ([#245](https://github.com/jdrouet/inapt/pull/245))
+
+### Other
+
+- *(e2e)* check Translation-en.gz by hash in the APT test ([#303](https://github.com/jdrouet/inapt/pull/303))
+- *(workflows)* lint the workflows with actionlint ([#299](https://github.com/jdrouet/inapt/pull/299))
+- *(readme)* show core configuration defaults ([#294](https://github.com/jdrouet/inapt/pull/294))
+- *(sqlite)* cover extra control fields in the restart test ([#288](https://github.com/jdrouet/inapt/pull/288))
+- *(domain)* remove stale incremental-sync comment ([#283](https://github.com/jdrouet/inapt/pull/283))
+- *(e2e)* check apt accepts a server-generated PGP key ([#276](https://github.com/jdrouet/inapt/pull/276))
+- *(e2e)* define the shared e2e helpers once ([#274](https://github.com/jdrouet/inapt/pull/274))
+- *(e2e)* wait for the server instead of fixed sleeps in setup ([#273](https://github.com/jdrouet/inapt/pull/273))
+- *(e2e)* remove the generated config dir when a test ends ([#269](https://github.com/jdrouet/inapt/pull/269))
+- pin workflow actions to commit SHAs ([#263](https://github.com/jdrouet/inapt/pull/263))
+- *(e2e)* use GITHUB_TOKEN for the GitHub sync when set ([#264](https://github.com/jdrouet/inapt/pull/264))
+- *(docker)* skip local build output and document the GitHub token ([#261](https://github.com/jdrouet/inapt/pull/261))
+- *(e2e)* sign the empty APT release with a freshly generated key ([#259](https://github.com/jdrouet/inapt/pull/259))
+- *(e2e)* parse the e2e configs in the normal test run ([#254](https://github.com/jdrouet/inapt/pull/254))
+- *(release)* tag the Docker image on a manual dispatch from a release tag ([#253](https://github.com/jdrouet/inapt/pull/253))
+- *(release-plz)* mint the App token with its client ID and drop default write scope ([#249](https://github.com/jdrouet/inapt/pull/249))
+- *(e2e)* wait for the sync log line instead of sleeping ([#250](https://github.com/jdrouet/inapt/pull/250))
+- *(deps)* bump serde family to 1.0.230 to drop yanked 1.0.229 ([#248](https://github.com/jdrouet/inapt/pull/248))
+- *(audit)* pin cargo-audit and escape PR annotations ([#243](https://github.com/jdrouet/inapt/pull/243))
+- *(readme)* make the setup steps work as written ([#238](https://github.com/jdrouet/inapt/pull/238))
+
 ## [0.3.7](https://github.com/jdrouet/inapt/compare/v0.3.6...v0.3.7) - 2026-12-09
 
 ### Fixed
