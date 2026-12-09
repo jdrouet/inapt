@@ -52,7 +52,6 @@ impl Middleware for TracingMiddleware {
             span.record("net.host.port", port);
         }
 
-        let _ = span.enter();
         next.run(req, extensions)
             .instrument(span.clone())
             .await
