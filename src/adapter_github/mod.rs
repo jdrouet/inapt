@@ -13,13 +13,24 @@ mod releases;
 #[derive(serde::Deserialize)]
 pub struct Config {
     #[serde(default = "Config::default_base_url")]
-    base_url: Cow<'static, str>,
+    pub(crate) base_url: Cow<'static, str>,
     #[serde(default = "Config::default_max_retry")]
-    max_retry: u32,
+    pub(crate) max_retry: u32,
     #[serde(default = "Config::default_timeout")]
-    timeout: u64,
+    pub(crate) timeout: u64,
     #[serde(default)]
     token: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base_url: Self::default_base_url(),
+            max_retry: Self::default_max_retry(),
+            timeout: Self::default_timeout(),
+            token: None,
+        }
+    }
 }
 
 impl Config {

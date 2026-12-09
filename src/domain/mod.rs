@@ -319,6 +319,20 @@ pub struct Config {
     pub repositories: Vec<String>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            origin: Self::default_origin(),
+            label: Self::default_label(),
+            suite: Self::default_suite(),
+            version: Self::default_version(),
+            codename: Self::default_codename(),
+            description: Self::default_description(),
+            repositories: Vec::new(),
+        }
+    }
+}
+
 impl Config {
     pub const fn default_origin() -> Cow<'static, str> {
         Cow::Borrowed("GitHub releases")

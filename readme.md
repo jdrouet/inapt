@@ -157,6 +157,8 @@ apk requests the index for the client's own architecture, for example `http://lo
 
 ### Configuration File (TOML)
 
+You can leave out the `core`, `github`, `http_server` and `worker` sections to use their defaults (without `core`, no repositories are synced); `pgp_cipher`, `rsa_signer` and `sqlite` are required.
+
 | Section | Key | Description | Default |
 |---------|-----|-------------|---------|
 | `core` | `origin` | Repository origin field | `GitHub releases` |
