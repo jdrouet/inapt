@@ -13,7 +13,7 @@ fn user_id_from_args(mut args: impl Iterator<Item = String>) -> anyhow::Result<S
     };
     match (flag.as_str(), args.next(), args.next()) {
         ("--user-id", Some(value), None) if !value.is_empty() => Ok(value),
-        _ => anyhow::bail!("{USAGE} (bad argument: {flag})"),
+        _ => anyhow::bail!(USAGE),
     }
 }
 
