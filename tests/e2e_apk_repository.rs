@@ -15,7 +15,8 @@ use bollard::query_parameters::{
     CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
     WaitContainerOptions,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
+use std::panic::AssertUnwindSafe;
 use tempfile::TempDir;
 
 mod e2e_common;
@@ -296,7 +297,7 @@ async fn should_update_apk_index_from_inapt_repository() {
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
 
-    let result = async {
+    let result = AssertUnwindSafe(async {
         build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, ALPINE_IMAGE).await?;
 
@@ -321,11 +322,13 @@ async fn should_update_apk_index_from_inapt_repository() {
         .await?;
 
         Ok::<(), anyhow::Error>(())
-    }
+    })
+    .catch_unwind()
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
 
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     result.and(cleanup_result).expect("E2E APK test failed");
 }
