@@ -140,8 +140,8 @@ jobs:
         env:
           VERSION: ${{ github.event.inputs.version }}
         run: |
-          if [[ "$GITHUB_REF" != "refs/tags/v${VERSION#v}" ]]; then
-            echo "::error::Run this workflow from the tag matching the version input (e.g. v0.1.0)"
+          if [[ "$GITHUB_REF" != "refs/tags/$VERSION" ]]; then
+            echo "::error::The version input must name the tag this workflow runs from (e.g. v0.1.0)"
             exit 1
           fi
 
