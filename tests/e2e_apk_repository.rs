@@ -20,6 +20,9 @@ use futures::StreamExt;
 use std::time::Duration;
 use walkdir::WalkDir;
 
+#[path = "e2e_config/apk.rs"]
+mod e2e_config;
+
 const ALPINE_IMAGE: &str = "alpine:3.21";
 
 /// Per-test image tag, so concurrent tests and runs never build or remove the same tag.
@@ -156,36 +159,6 @@ fn walk_directory(path: &std::path::Path, prefix: &str) -> Result<Vec<(String, V
     Ok(results)
 }
 
-/// Create a test configuration for inapt
-fn create_test_config(inapt_port: u16) -> String {
-    format!(
-        r#"[core]
-# Small upstream project publishing unsigned nfpm-built .apk assets.
-repositories = ["goreleaser/example"]
-
-[github]
-base_url = "https://api.github.com"
-
-[http_server]
-address = "0.0.0.0"
-port = {}
-
-[pgp_cipher]
-private_key_path = "/app/private-key.pem"
-
-[rsa_signer]
-private_key_path = "/app/rsa-private-key.pem"
-
-[sqlite]
-path = "/tmp/inapt.db"
-
-[worker]
-interval = 3600
-"#,
-        inapt_port
-    )
-}
-
 /// Pull a Docker image if it doesn't exist locally
 async fn pull_image(docker: &Docker, image: &str) -> Result<()> {
     println!("Pulling image: {}...", image);
@@ -259,7 +232,7 @@ async fn start_inapt_container(
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
 
-    let config_content = create_test_config(3000);
+    let config_content = e2e_config::create_test_config(3000);
 
     let temp_dir = tempfile::tempdir()?;
     let config_path = temp_dir.path().join("config.toml");
