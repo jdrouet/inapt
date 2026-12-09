@@ -244,14 +244,17 @@ where
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
             if let Err(err) = self.synchronize_apk_repo(repo.as_str()).await {
-                errors.push(err);
+                errors.push(format!("{repo}: {err:#}"));
             }
         }
 
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(anyhow::anyhow!("apk synchronization failed"))
+            Err(anyhow::anyhow!(
+                "apk synchronization failed: {}",
+                errors.join("; ")
+            ))
         }
     }
 }
@@ -641,7 +644,8 @@ where
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
             if let Err(err) = self.synchronize_repo(repo.as_str()).await {
-                errors.push(err);
+                // Not every error carries the repository in its context chain.
+                errors.push(format!("{repo}: {err:#}"));
             }
         }
 
@@ -662,7 +666,10 @@ where
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(anyhow::anyhow!("synchronization failed"))
+            Err(anyhow::anyhow!(
+                "synchronization failed: {}",
+                errors.join("; ")
+            ))
         }
     }
 }
@@ -1360,7 +1367,7 @@ SHA256:
             .expect_stream_releases_with_assets()
             .returning(|repo| {
                 let result = if repo == "owner/bad" {
-                    Err(anyhow::anyhow!("fail"))
+                    Err(anyhow::anyhow!("rate limited"))
                 } else {
                     Ok(vec![])
                 };
@@ -1425,7 +1432,10 @@ SHA256:
             package_store: mock_package_store,
         };
         let result = AptRepositoryWriter::synchronize(&service).await;
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "synchronization failed: owner/bad: repository owner/bad: rate limited"
+        );
     }
 
     // AptRepositoryReader tests
@@ -2852,13 +2862,20 @@ SHA256:
             version: "0.1.0".into(),
             codename: "testcode".into(),
             description: "Test repo".into(),
-            repositories: vec!["owner/repo".to_string()],
+            repositories: vec!["owner/good".to_string(), "owner/bad".to_string()],
         });
 
         let mut mock_package_source = MockPackageSource::new();
         mock_package_source
             .expect_stream_apk_releases_with_assets()
-            .returning(|_repo| Box::pin(async { Err(anyhow::anyhow!("network failure")) }));
+            .returning(|repo| {
+                let result = if repo == "owner/bad" {
+                    Err(anyhow::anyhow!("network failure"))
+                } else {
+                    Ok(vec![])
+                };
+                Box::pin(async move { result })
+            });
 
         let service = ApkRepositoryService {
             config,
@@ -2870,7 +2887,10 @@ SHA256:
         };
 
         let result = ApkRepositoryWriter::synchronize(&service).await;
-        assert!(result.is_err());
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "apk synchronization failed: owner/bad: repository owner/bad: network failure"
+        );
     }
 
     #[tokio::test]
