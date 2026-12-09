@@ -2,8 +2,10 @@ services:
   inapt:
     build: .
     environment:
-      RUST_LOG: debug
-      REPO_REPOSITORIES: OctopusDeploy/cli
+      CONFIG_PATH: /etc/inapt/config.toml
+      TRACING_LEVEL: info,inapt=debug
+    volumes:
+      - ./package/config.toml:/etc/inapt/config.toml:ro
   runner:
     build:
       context: .
