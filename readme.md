@@ -39,7 +39,7 @@ Extract the public key to share with users:
 head -n 20 resources/private-key.pem > public-key.asc
 ```
 
-The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
+The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup. The parent directory must already exist. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
 
 Keep this file. If it is lost, inapt generates a new key at the next startup, and every Alpine client must then trust the new public key.
 
