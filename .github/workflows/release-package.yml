@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g., 0.1.0)"
+        description: "Release tag to publish (e.g., v0.1.0); run the workflow from that same tag"
         required: true
         type: string
   push:
@@ -20,7 +20,23 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  check-dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      # A dispatch must run from the release tag, so every artifact holds that tag's code.
+      # The job itself always runs: a skipped job would skip the jobs that need it.
+      - name: check dispatch ref matches version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/tags/$VERSION" ]]; then
+            echo "::error::The version input must name the tag this workflow runs from (e.g. v0.1.0)"
+            exit 1
+          fi
+
   build-deb:
+    needs: check-dispatch
     strategy:
       matrix:
         include:
@@ -54,6 +70,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-docker:
+    needs: check-dispatch
     strategy:
       fail-fast: false
       matrix:
@@ -139,11 +156,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # latest follows tag pushes only, so re-running an older release cannot roll it back.
+          flavor: |
+            latest=${{ github.event_name == 'push' && 'auto' || 'false' }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: create manifest list and push
         working-directory: ${{ runner.temp }}/digests
