@@ -1,5 +1,6 @@
 use rsa::PrivateKey;
-use rsa::pkcs1::{EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::pkcs1::EncodeRsaPrivateKey;
+use rsa::pkcs8::EncodePublicKey;
 
 fn main() -> anyhow::Result<()> {
     let mut rng = getrandom::SysRng;
@@ -7,7 +8,7 @@ fn main() -> anyhow::Result<()> {
     let public_key = private_key.to_public_key();
 
     let private_pem = private_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?;
-    let public_pem = public_key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)?;
+    let public_pem = public_key.to_public_key_pem(rsa::pkcs8::LineEnding::LF)?;
 
     print!("{}", *private_pem);
     print!("{public_pem}");
