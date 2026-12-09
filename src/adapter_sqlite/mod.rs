@@ -2031,4 +2031,60 @@ mod tests {
             .unwrap();
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 2);
     }
+
+    // A temporary failure next to a gone asset must fail the sync and keep the release unscanned.
+    #[tokio::test]
+    async fn should_fail_apk_sync_and_keep_release_unscanned_when_asset_gone_and_other_fails() {
+        let storage = create_test_storage().await;
+        let svc = apk_service(
+            &storage,
+            apk_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]),
+            MockApkMetadataExtractor::new(),
+        );
+        assert!(
+            svc.synchronize().await.is_err(),
+            "temporary failure must fail the sync"
+        );
+        assert!(
+            scanned_release_ids(&storage, ReleaseKind::Apk)
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn should_warn_with_repo_release_and_asset_when_apk_asset_is_gone() {
+        let logs = crate::tracing::testing::capture_logs();
+        let storage = create_test_storage().await;
+        let svc = apk_service(
+            &storage,
+            apk_gone_source(&[(100, Fetch::Gone), (101, Fetch::Gone), (200, Fetch::Gone)]),
+            MockApkMetadataExtractor::new(),
+        );
+        svc.synchronize().await.unwrap();
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "asset is gone, skipping it repo.owner=owner repo.name=repo release_id=1 asset=pkg-100-1.0.0-r0.apk"
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_warn_with_repo_release_and_asset_when_deb_asset_is_gone() {
+        let logs = crate::tracing::testing::capture_logs();
+        let storage = create_test_storage().await;
+        let mut svc = restart_service(&storage, vec!["owner/repo".to_string()]);
+        svc.package_source =
+            deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Gone), (200, Fetch::Gone)]);
+        svc.synchronize().await.unwrap();
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "asset is gone, skipping it repo.owner=owner repo.name=repo release_id=1 asset=pkg-100_1.0.0_amd64.deb"
+            ),
+            "{text}"
+        );
+    }
 }
