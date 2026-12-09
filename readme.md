@@ -68,7 +68,7 @@ description = "Packages from GitHub releases"
 repositories = ["myorg/myproject", "myorg/another-project"]
 
 [github]
-# Optional: for private repos or higher rate limits
+# Optional: for private repos or higher rate limits (without a token, GitHub allows 60 requests per hour per IP)
 # token = "ghp_..."
 
 [http_server]
@@ -165,7 +165,7 @@ apk requests the index for the client's own architecture, for example `http://lo
 | `core` | `description` | Repository description | |
 | `core` | `repositories` | List of GitHub repos (owner/repo) | |
 | `github` | `base_url` | GitHub API URL | `https://api.github.com` |
-| `github` | `token` | GitHub token (optional) | |
+| `github` | `token` | GitHub token (optional). Without it, GitHub allows 60 API requests per hour per IP | |
 | `github` | `max_retry` | Max HTTP retries | `5` |
 | `github` | `timeout` | Request timeout (seconds) | `60` |
 | `http_server` | `address` | Bind address | `0.0.0.0` |
@@ -287,6 +287,8 @@ docker compose logs -f inapt   # wait for "apt synchro completed"
 docker compose run --rm runner apt-get update
 docker compose down
 ```
+
+The demo syncs from GitHub without a token. GitHub allows 60 API requests per hour per IP address for anonymous requests, so repeated `docker compose up` runs can hit this limit. To lift it, set `token` in the `[github]` section of `package/config.toml`. For public repositories, the token needs no scopes.
 
 ### Manual Docker Build
 
