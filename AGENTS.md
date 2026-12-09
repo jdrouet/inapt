@@ -2,6 +2,11 @@
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for development guidelines, code style, and contribution opportunities.
 
+## Before pushing
+
+- Run the checks in CONTRIBUTING.md's Code Quality section with `RUSTFLAGS=-Dwarnings`, as CI does.
+- Never edit `CHANGELOG.md`: release-plz generates it.
+
 ## Attribution
 
 **Never mention Claude, Claude Code, or any AI assistant in commits or pull requests.**
