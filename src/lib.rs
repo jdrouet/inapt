@@ -30,8 +30,22 @@ pub struct Config {
 
 impl Config {
     pub fn from_path(path: impl Into<std::path::PathBuf>) -> anyhow::Result<Self> {
-        let content = std::fs::read(path.into()).context("unable to read file")?;
-        Ok(toml::from_slice(&content)?)
+        let path = path.into();
+        let (config, unknown) = Self::load(&path)?;
+        for field in unknown {
+            ::tracing::warn!(path = %path.display(), %field, "ignoring unknown config field");
+        }
+        Ok(config)
+    }
+
+    /// Loads the config and returns the dotted paths of unknown fields, in file order.
+    pub fn load(path: impl Into<std::path::PathBuf>) -> anyhow::Result<(Self, Vec<String>)> {
+        let content = std::fs::read_to_string(path.into()).context("unable to read file")?;
+        let mut unknown = Vec::new();
+        let config = serde_ignored::deserialize(toml::Deserializer::parse(&content)?, |path| {
+            unknown.push(path.to_string());
+        })?;
+        Ok((config, unknown))
     }
 
     pub async fn build(self) -> anyhow::Result<Application> {
@@ -91,10 +105,110 @@ impl Application {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
     use super::Config;
+
+    const VALID: &str = r#"
+[core]
+repositories = ["jdrouet/inapt"]
+[github]
+base_url = "https://api.github.com"
+[http_server]
+address = "0.0.0.0"
+port = 3000
+[pgp_cipher]
+private_key_path = "/tmp/pgp.pem"
+[rsa_signer]
+private_key_path = "/tmp/rsa.pem"
+[sqlite]
+path = "/tmp/inapt.db"
+[worker]
+interval = 60
+"#;
+
+    fn temp_config(content: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file
+    }
+
+    fn with_unknown_fields() -> String {
+        format!(
+            "{}\n[storage]\npath = \"x\"\n",
+            VALID.replace("[github]\n", "[github]\ntokn = \"x\"\n")
+        )
+    }
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn warnings(path: &std::path::Path) -> Vec<String> {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            Config::from_path(path).unwrap();
+        });
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        output.lines().map(str::to_owned).collect()
+    }
 
     #[test]
     fn should_parse_when_loading_the_packaged_example() {
-        Config::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/package/config.toml")).unwrap();
+        let (_, unknown) =
+            Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/package/config.toml")).unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn should_parse_when_loading_the_repository_config() {
+        let (_, unknown) =
+            Config::load(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+
+    #[test]
+    fn should_report_unknown_fields_when_loading() {
+        let file = temp_config(&with_unknown_fields());
+        let (_, mut unknown) = Config::load(file.path()).unwrap();
+        unknown.sort();
+        assert_eq!(unknown, ["github.tokn", "storage"]);
+    }
+
+    #[test]
+    fn should_warn_once_per_unknown_field_when_loading_from_path() {
+        let file = temp_config(&with_unknown_fields());
+        let lines = warnings(file.path());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for field in ["github.tokn", "storage"] {
+            let needle = format!("field={field}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.contains("WARN") && l.contains(&needle)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn should_not_warn_when_loading_a_clean_config_from_path() {
+        let file = temp_config(VALID);
+        let lines = warnings(file.path());
+        assert!(lines.is_empty(), "{lines:?}");
     }
 }
