@@ -126,7 +126,7 @@ Path parameters:
 
 - `p`: pool prefix directory. The server ignores it, so it does not need to match the package name.
 - `pkg`: package name, matched against the `Package` field of the stored packages.
-- `file`: the `.deb` asset file name. It must equal the stored asset file name.
+- `file`: the asset file name, usually ending in `.deb`. It must equal the stored asset file name.
 
 Redirects the client to the GitHub release asset.
 
