@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
 use bollard::query_parameters::{
     BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions,
-    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
+    RemoveContainerOptions, RemoveImageOptions, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::{Docker, body_full};
 use bytes::Bytes;
@@ -22,10 +22,13 @@ use walkdir::WalkDir;
 
 const ALPINE_IMAGE: &str = "alpine:3.21";
 
-const INAPT_IMAGE_NAME: &str = "inapt-e2e-test";
+/// Per-test image tag, so concurrent tests and runs never build or remove the same tag.
+fn inapt_image(test_name: &str) -> String {
+    format!("inapt-e2e-test:{test_name}")
+}
 
 /// Build the inapt Docker image from the project's Dockerfile
-async fn build_inapt_image(docker: &Docker) -> Result<()> {
+async fn build_inapt_image(docker: &Docker, test_name: &str) -> Result<()> {
     println!("Building inapt Docker image...");
 
     let mut tar_builder = tar::Builder::new(Vec::new());
@@ -51,7 +54,7 @@ async fn build_inapt_image(docker: &Docker) -> Result<()> {
 
     let build_options = BuildImageOptions {
         dockerfile: "Dockerfile".to_string(),
-        t: Some(INAPT_IMAGE_NAME.to_string()),
+        t: Some(inapt_image(test_name)),
         rm: true,
         ..Default::default()
     };
@@ -299,7 +302,7 @@ async fn start_inapt_container(
     };
 
     let config = ContainerCreateBody {
-        image: Some(INAPT_IMAGE_NAME.to_string()),
+        image: Some(inapt_image(test_name)),
         hostname: Some(container_name.clone()),
         env: Some(vec!["CONFIG_PATH=/app/config.toml".to_string()]),
         host_config: Some(host_config),
@@ -506,12 +509,7 @@ echo "=== APK client test completed ==="
 }
 
 /// Cleanup test resources
-async fn cleanup(
-    docker: &Docker,
-    inapt_container_id: Option<&str>,
-    network_id: Option<&str>,
-    test_name: &str,
-) {
+async fn cleanup(docker: &Docker, inapt_container_id: Option<&str>, test_name: &str) -> Result<()> {
     if let Some(container_id) = inapt_container_id {
         let _ = docker
             .remove_container(
@@ -546,25 +544,34 @@ async fn cleanup(
         )
         .await;
 
-    if let Some(network) = network_id {
-        let _ = docker.remove_network(network).await;
+    let _ = docker
+        .remove_network(&format!("inapt-e2e-{}", test_name))
+        .await;
+
+    match docker
+        .remove_image(&inapt_image(test_name), None::<RemoveImageOptions>, None)
+        .await
+    {
+        Ok(_)
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(err) => Err(err).context("Failed to remove inapt image"),
     }
 }
 
 #[tokio::test]
 async fn should_update_apk_index_from_inapt_repository() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
-    let test_name = "apk-update";
+    let test_name = &format!("apk-update-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
-    let mut network_id: Option<String> = None;
 
     let result = async {
-        build_inapt_image(&docker).await?;
+        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, ALPINE_IMAGE).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
-        network_id = Some(net_id.clone());
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let (container_id, rsa_public_key) =
@@ -587,13 +594,7 @@ async fn should_update_apk_index_from_inapt_repository() {
     }
     .await;
 
-    cleanup(
-        &docker,
-        inapt_container_id.as_deref(),
-        network_id.as_deref(),
-        test_name,
-    )
-    .await;
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
 
-    result.expect("E2E APK test failed");
+    result.and(cleanup_result).expect("E2E APK test failed");
 }

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
 use bollard::query_parameters::{
     BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions,
-    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
+    RemoveContainerOptions, RemoveImageOptions, StartContainerOptions, WaitContainerOptions,
 };
 use bollard::{Docker, body_full};
 use bytes::Bytes;
@@ -22,10 +22,13 @@ use walkdir::WalkDir;
 
 const DEBIAN_IMAGE: &str = "debian:bookworm";
 
-const INAPT_IMAGE_NAME: &str = "inapt-e2e-test";
+/// Per-test image tag, so concurrent tests and runs never build or remove the same tag.
+fn inapt_image(test_name: &str) -> String {
+    format!("inapt-e2e-test:{test_name}")
+}
 
 /// Build the inapt Docker image from the project's Dockerfile
-async fn build_inapt_image(docker: &Docker) -> Result<()> {
+async fn build_inapt_image(docker: &Docker, test_name: &str) -> Result<()> {
     println!("Building inapt Docker image...");
 
     // Create a tar archive of the build context
@@ -58,7 +61,7 @@ async fn build_inapt_image(docker: &Docker) -> Result<()> {
 
     let build_options = BuildImageOptions {
         dockerfile: "Dockerfile".to_string(),
-        t: Some(INAPT_IMAGE_NAME.to_string()),
+        t: Some(inapt_image(test_name)),
         rm: true,
         ..Default::default()
     };
@@ -311,7 +314,7 @@ async fn start_inapt_container(
     };
 
     let config = ContainerCreateBody {
-        image: Some(INAPT_IMAGE_NAME.to_string()),
+        image: Some(inapt_image(test_name)),
         hostname: Some(container_name.clone()),
         env: Some(vec!["CONFIG_PATH=/app/config.toml".to_string()]),
         host_config: Some(host_config),
@@ -523,12 +526,7 @@ echo "=== APT client test completed ==="
 }
 
 /// Cleanup test resources
-async fn cleanup(
-    docker: &Docker,
-    inapt_container_id: Option<&str>,
-    network_id: Option<&str>,
-    test_name: &str,
-) {
+async fn cleanup(docker: &Docker, inapt_container_id: Option<&str>, test_name: &str) -> Result<()> {
     if let Some(container_id) = inapt_container_id {
         let _ = docker
             .remove_container(
@@ -564,28 +562,37 @@ async fn cleanup(
         )
         .await;
 
-    if let Some(network) = network_id {
-        let _ = docker.remove_network(network).await;
+    let _ = docker
+        .remove_network(&format!("inapt-e2e-{}", test_name))
+        .await;
+
+    match docker
+        .remove_image(&inapt_image(test_name), None::<RemoveImageOptions>, None)
+        .await
+    {
+        Ok(_)
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => Ok(()),
+        Err(err) => Err(err).context("Failed to remove inapt image"),
     }
 }
 
 #[tokio::test]
 async fn test_apt_get_update_against_inapt_repository() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
-    let test_name = "apt-update";
+    let test_name = &format!("apt-update-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
-    let mut network_id: Option<String> = None;
 
-    // Ensure cleanup happens even on panic
+    // Cleanup runs on any returned error
     let result = async {
         // Build the inapt image and pull Debian image
-        build_inapt_image(&docker).await?;
+        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         // Setup network
         let net_id = setup_network(&docker, test_name).await?;
-        network_id = Some(net_id.clone());
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
@@ -605,34 +612,26 @@ async fn test_apt_get_update_against_inapt_repository() {
     .await;
 
     // Cleanup
-    cleanup(
-        &docker,
-        inapt_container_id.as_deref(),
-        network_id.as_deref(),
-        test_name,
-    )
-    .await;
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
 
     // Propagate error after cleanup
-    result.expect("E2E test failed");
+    result.and(cleanup_result).expect("E2E test failed");
 }
 
 #[tokio::test]
 async fn test_apt_get_update_with_by_hash() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
-    let test_name = "by-hash";
+    let test_name = &format!("by-hash-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
-    let mut network_id: Option<String> = None;
 
     let result = async {
         // Build the inapt image and pull Debian image
-        build_inapt_image(&docker).await?;
+        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         // Setup network
         let net_id = setup_network(&docker, test_name).await?;
-        network_id = Some(net_id.clone());
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
@@ -686,15 +685,9 @@ async fn test_apt_get_update_with_by_hash() {
     }
     .await;
 
-    cleanup(
-        &docker,
-        inapt_container_id.as_deref(),
-        network_id.as_deref(),
-        test_name,
-    )
-    .await;
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
 
-    result.expect("E2E by-hash test failed");
+    result.and(cleanup_result).expect("E2E by-hash test failed");
 }
 
 /// Run a test that verifies by-hash is advertised in the Release file
@@ -997,17 +990,15 @@ echo "AC2 checks passed"
 #[tokio::test]
 async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
-    let test_name = "fresh-failing";
+    let test_name = &format!("fresh-failing-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
-    let mut network_id: Option<String> = None;
 
     let result = async {
-        build_inapt_image(&docker).await?;
+        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
-        network_id = Some(net_id.clone());
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let container_id = start_inapt_container(
@@ -1029,13 +1020,9 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     }
     .await;
 
-    cleanup(
-        &docker,
-        inapt_container_id.as_deref(),
-        network_id.as_deref(),
-        test_name,
-    )
-    .await;
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
 
-    result.expect("E2E fresh-install test failed");
+    result
+        .and(cleanup_result)
+        .expect("E2E fresh-install test failed");
 }
