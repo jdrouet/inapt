@@ -99,7 +99,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        // The message of a 5xx stays in the logs and never reaches the client.
+        // The 5xx message is discarded here; callers must log the underlying error themselves.
         if self.status_code.is_server_error() {
             return (self.status_code, "internal server error").into_response();
         }

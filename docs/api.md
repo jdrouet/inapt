@@ -147,7 +147,7 @@ Path parameter: `arch`, an APK architecture name such as `x86_64`. The server do
 Returns the signed index: two concatenated gzip streams, a signature archive followed by the archive that holds `APKINDEX`. It lists the stored packages of that architecture.
 
 - `200 OK`, `Content-Type: application/gzip`. An architecture with no packages still returns a signed index with no entries.
-- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
+- `500 Internal Server Error`, body `internal server error`: loading or building the signed index failed. The error is written to the server log only.
 
 ### GET /{arch}/{filename}
 
