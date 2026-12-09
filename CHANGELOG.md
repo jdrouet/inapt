@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.7](https://github.com/jdrouet/inapt/compare/v0.3.6...v0.3.7) - 2026-12-09
+
+### Fixed
+
+- *(package)* ship an example config that loads ([#237](https://github.com/jdrouet/inapt/pull/237))
+- *(http)* say "not found" for unknown paths under /pool ([#227](https://github.com/jdrouet/inapt/pull/227))
+- *(sync)* skip apk packages whose architecture is dists or pool ([#226](https://github.com/jdrouet/inapt/pull/226))
+- *(http)* say "not found" for unknown two-segment paths ([#223](https://github.com/jdrouet/inapt/pull/223))
+- *(apt)* serve a valid empty xz translation file ([#222](https://github.com/jdrouet/inapt/pull/222))
+- *(http)* hide internal error details in 5xx responses ([#216](https://github.com/jdrouet/inapt/pull/216))
+
+### Other
+
+- *(release)* run release-plz with a GitHub App token ([#234](https://github.com/jdrouet/inapt/pull/234))
+- document APK support in the readme ([#230](https://github.com/jdrouet/inapt/pull/230))
+- *(audit)* report cargo audit findings on pull requests ([#228](https://github.com/jdrouet/inapt/pull/228))
+- document the CI checks and changelog ownership for contributors ([#221](https://github.com/jdrouet/inapt/pull/221))
+
 ## [0.3.6](https://github.com/jdrouet/inapt/compare/v0.3.5...v0.3.6) - 2026-12-08
 
 ### Added
