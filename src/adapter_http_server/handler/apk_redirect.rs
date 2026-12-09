@@ -1,5 +1,5 @@
 use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 use crate::adapter_http_server::{HealthCheck, ServerState};
@@ -25,12 +25,17 @@ where
             super::ApiError::internal("unable to fetch APK package")
         })?;
     let item = item.ok_or_else(|| super::ApiError::not_found("package not found"))?;
-    Ok((StatusCode::FOUND, [(header::LOCATION, item.asset.url)]).into_response())
+    let location = HeaderValue::try_from(item.asset.url).map_err(|err| {
+        tracing::error!(error = ?err, "invalid asset url");
+        super::ApiError::internal("invalid asset url")
+    })?;
+    Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
 
     use crate::adapter_http_server::{HealthCheck, ServerState};
     use crate::domain::entity::{ApkAsset, ApkMetadata, ApkPackage};
@@ -103,6 +108,38 @@ mod tests {
             response.headers().get("location").unwrap(),
             "https://github.com/owner/repo/releases/download/v1/busybox-1.37.0-r14.apk"
         );
+    }
+
+    #[tokio::test]
+    async fn should_return_generic_error_when_asset_url_is_invalid() {
+        let mut package = sample_apk_package();
+        package.asset.url = "https://example.com/a\nb".to_string();
+        let mut apk_repository = MockApkRepositoryService::new();
+        apk_repository
+            .expect_apk_package()
+            .once()
+            .return_once(|_, _| Box::pin(async { Ok(Some(package)) }));
+
+        let response = super::handler(
+            State(ServerState {
+                apt_repository: MockAptRepositoryService::new(),
+                apk_repository,
+                health_checker: MockHealthCheck,
+            }),
+            Path(("x86_64".to_string(), "busybox-1.37.0-r14.apk".to_string())),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"internal server error");
     }
 
     #[tokio::test]

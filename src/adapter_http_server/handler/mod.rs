@@ -99,12 +99,18 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
+        // The message of a 5xx stays in the logs and never reaches the client.
+        if self.status_code.is_server_error() {
+            return (self.status_code, "internal server error").into_response();
+        }
         (self.status_code, self.message).into_response()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
+
     use crate::adapter_http_server::HealthCheck;
     use crate::domain::prelude::{MockApkRepositoryService, MockAptRepositoryService};
 
@@ -115,6 +121,32 @@ mod tests {
         async fn health_check(&self) -> anyhow::Result<()> {
             Ok(())
         }
+    }
+
+    async fn body_string(response: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn should_hide_message_when_internal_error() {
+        let response =
+            super::ApiError::internal("open /var/lib/inapt/secret.key: permission denied")
+                .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(body_string(response).await, "internal server error");
+    }
+
+    #[tokio::test]
+    async fn should_keep_message_when_not_found() {
+        let response = super::ApiError::not_found("release not found").into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(body_string(response).await, "release not found");
     }
 
     /// Test that the router can be built without panicking.

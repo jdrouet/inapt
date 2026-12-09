@@ -14,7 +14,10 @@ where
     match state.apt_repository.signed_release_metadata().await {
         Ok(Some(value)) => Ok(value),
         Ok(None) => Err(ApiError::not_found("release not found")),
-        Err(err) => Err(ApiError::internal(err.to_string())),
+        Err(err) => {
+            tracing::error!(error = ?err, "unable to fetch signed release");
+            Err(ApiError::internal("unable to fetch signed release"))
+        }
     }
 }
 
