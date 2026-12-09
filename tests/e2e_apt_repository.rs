@@ -8,7 +8,7 @@
 
 #![cfg(feature = "e2e-docker")]
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use bollard::models::{ContainerCreateBody, HostConfig, NetworkCreateRequest};
 use bollard::query_parameters::{
     BuildImageOptions, CreateContainerOptions, CreateImageOptions, LogsOptions,
@@ -17,6 +17,8 @@ use bollard::query_parameters::{
 use bollard::{Docker, body_full};
 use bytes::Bytes;
 use futures::StreamExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 use walkdir::WalkDir;
 
@@ -240,9 +242,9 @@ async fn start_inapt_container(
     test_name: &str,
     repository: &str,
     github_extra: &str,
+    private_key_path: &Path,
 ) -> Result<String> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
@@ -335,6 +337,7 @@ async fn run_apt_client_test(
     inapt_hostname: &str,
     test_name: &str,
     extra_checks: &str,
+    public_key_path: &Path,
 ) -> Result<()> {
     let container_name = format!("inapt-e2e-client-{}", test_name);
 
@@ -348,9 +351,6 @@ async fn run_apt_client_test(
             }),
         )
         .await;
-
-    let public_key_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/public-key.pem");
 
     let host_config = HostConfig {
         binds: Some(vec![format!(
@@ -569,15 +569,31 @@ async fn test_apt_get_update_against_inapt_repository() {
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let container_id =
-            start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let container_id = start_inapt_container(
+            &docker,
+            &net_id,
+            test_name,
+            "jdrouet/inapt",
+            "",
+            &resources.join("private-key.pem"),
+        )
+        .await?;
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
         wait_for_log(&docker, &container_id, "apt synchro completed").await?;
 
         // Run the APT client test
-        run_apt_client_test(&docker, &net_id, &server_hostname, test_name, "").await?;
+        run_apt_client_test(
+            &docker,
+            &net_id,
+            &server_hostname,
+            test_name,
+            "",
+            &resources.join("public-key.pem"),
+        )
+        .await?;
 
         Ok::<(), anyhow::Error>(())
     }
@@ -607,8 +623,16 @@ async fn test_apt_get_update_with_by_hash() {
 
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let container_id =
-            start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
+        let private_key = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/private-key.pem");
+        let container_id = start_inapt_container(
+            &docker,
+            &net_id,
+            test_name,
+            "jdrouet/inapt",
+            "",
+            &private_key,
+        )
+        .await?;
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -935,6 +959,33 @@ async fn wait_for_log(docker: &Docker, container_id: &str, needle: &str) -> Resu
     Ok(())
 }
 
+/// Generates a key pair with `inapt-genkey` and writes each half into `dir`.
+/// The server signs with the secret-key block, so it gets that block alone.
+fn generate_key(dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    // Read at run time: `cargo check` does not define it at compile time.
+    let genkey = std::env::var("CARGO_BIN_EXE_inapt-genkey")?;
+    let output = Command::new(genkey).output()?;
+    ensure!(
+        output.status.success(),
+        "inapt-genkey failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let Some((public, private)) = stdout.split_once("-----BEGIN PGP PRIVATE KEY BLOCK-----") else {
+        bail!("inapt-genkey output has no private key block");
+    };
+    ensure!(
+        public.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"),
+        "inapt-genkey output does not start with a public key block"
+    );
+    let private = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----{private}");
+    let public_path = dir.join("public.asc");
+    let private_path = dir.join("private.asc");
+    std::fs::write(&public_path, public)?;
+    std::fs::write(&private_path, private)?;
+    Ok((public_path, private_path))
+}
+
 /// Checks that the empty Release, its signatures and the empty Packages are served and consistent.
 fn empty_release_checks(inapt_hostname: &str) -> String {
     format!(
@@ -971,6 +1022,9 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
 
         let net_id = setup_network(&docker, test_name).await?;
 
+        let keys = tempfile::tempdir()?;
+        let (public_key, private_key) = generate_key(keys.path())?;
+
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let container_id = start_inapt_container(
             &docker,
@@ -978,6 +1032,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             test_name,
             "does-not/exist",
             "timeout = 10\nmax_retry = 0",
+            &private_key,
         )
         .await?;
         inapt_container_id = Some(container_id.clone());
@@ -985,7 +1040,15 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         wait_for_log(&docker, &container_id, "apt synchro failed").await?;
 
         let checks = empty_release_checks(&server_hostname);
-        run_apt_client_test(&docker, &net_id, &server_hostname, test_name, &checks).await?;
+        run_apt_client_test(
+            &docker,
+            &net_id,
+            &server_hostname,
+            test_name,
+            &checks,
+            &public_key,
+        )
+        .await?;
 
         Ok::<(), anyhow::Error>(())
     }
