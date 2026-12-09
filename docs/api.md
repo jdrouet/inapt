@@ -40,7 +40,7 @@ Returns the release metadata as a Debian control document (`Origin`, `Label`, `S
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8` (axum default for a `String` body).
 - `404 Not Found`, body `release not found`: no release is stored yet.
-- `500 Internal Server Error`: the lookup failed. The body is the error message.
+- `500 Internal Server Error`: the lookup failed. The body is `internal server error`. The error is written to the server log only.
 
 Whenever the release is rebuilt and no packages are stored, the server serves an empty release: a fresh install where every repository failed, no repositories configured, or repositories with no `.deb` assets ([#171](https://github.com/jdrouet/inapt/issues/171), [#204](https://github.com/jdrouet/inapt/pull/204)). It lists one architecture, `amd64`, whose `Packages` file is empty, so the checksum entries that apt requires are still present. Until a release is stored, the route returns the 404 above.
 
@@ -50,7 +50,7 @@ Returns the same `Release` document as an OpenPGP cleartext-signed message.
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8`.
 - `404 Not Found`, body `release not found`: no release is stored yet.
-- `500 Internal Server Error`: lookup or signing failed. The body is the error message.
+- `500 Internal Server Error`: lookup or signing failed. The body is `internal server error`. The error is written to the server log only.
 
 ### GET /dists/stable/Release.gpg
 
@@ -58,7 +58,7 @@ Returns an ASCII-armored detached signature of the `Release` document.
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8`.
 - `404 Not Found`, body `release not found`: no release is stored yet.
-- `500 Internal Server Error`: lookup or signing failed. The body is the error message.
+- `500 Internal Server Error`: lookup or signing failed. The body is `internal server error`. The error is written to the server log only.
 
 ### GET /dists/stable/main/binary-{arch}/Packages
 
@@ -67,7 +67,7 @@ Path parameter: `arch`, an architecture name such as `amd64`. The server does no
 Returns the package stanzas for that architecture, separated by a blank line.
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8`. An architecture with no packages, or no stored release, gives an empty body, not a 404.
-- `500 Internal Server Error`, body `unable to fetch packages`.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
 ### GET /dists/stable/main/binary-{arch}/Packages.gz
 
@@ -76,7 +76,7 @@ Path parameter: `arch`, as above.
 Returns the `Packages` content gzip-compressed.
 
 - `200 OK`. No `Content-Type` is set explicitly, so axum uses `application/octet-stream` for the `Vec<u8>` body.
-- `500 Internal Server Error`, body `unable to fetch packages` or `unable to compress response`.
+- `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
 
 ### GET /dists/stable/main/binary-{arch}/by-hash/SHA256/{hash}
 
@@ -90,7 +90,7 @@ Returns the plain or the gzip-compressed Packages index, depending on which hash
 - `200 OK`, `Content-Type: text/plain; charset=utf-8` for the plain hash, `application/gzip` for the compressed hash.
 - `404 Not Found`, body `hash not found`: no architecture has this hash, or no release is stored.
 - `404 Not Found`, body `hash not found for this architecture`: the hash belongs to a different architecture than `arch`.
-- `500 Internal Server Error`, body `unable to find architecture by hash`, `unable to fetch packages` or `unable to compress response`.
+- `500 Internal Server Error`, body `internal server error`: the hash lookup, the packages lookup or the compression failed. The error is written to the server log only.
 
 ### GET /dists/stable/main/i18n/by-hash/SHA256/{hash}
 
@@ -100,7 +100,7 @@ The route returns the same response as `/dists/stable/main/i18n/Translation-en` 
 
 - `200 OK`, `Content-Type: text/plain` for the plain hash, `application/gzip` for the compressed hash.
 - `404 Not Found`, body `hash not found`: the hash matches neither Translation hash, or no release is stored.
-- `500 Internal Server Error`, body `unable to find translation by hash`, `unable to fetch translation file` or `unable to compress translation file`.
+- `500 Internal Server Error`, body `internal server error`: the hash lookup, the translation lookup or the compression failed. The error is written to the server log only.
 
 ### GET /dists/stable/main/i18n/{filename}
 
@@ -116,7 +116,7 @@ Only English (`en`) has content: package descriptions for all architectures, one
 | `Translation-{lang}.xz` | `application/x-xz` | A fixed 21-byte payload for every language, including `en`. It starts with the xz magic number but is not a valid xz stream (`xz -t` reports corrupt data), so a client that decompresses it gets an error despite the `200 OK`. |
 
 - `404 Not Found`, body `Invalid translation filename`: `filename` does not start with `Translation-`.
-- `500 Internal Server Error`, body `unable to fetch translation file` or `unable to compress translation file`.
+- `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
 
 The server does not check that `{lang}` is a real language code. Any value other than `en` is treated as an unsupported language.
 
@@ -132,7 +132,7 @@ Redirects the client to the GitHub release asset.
 
 - `308 Permanent Redirect`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
 - `404 Not Found`, body `package not found`: no stored package has this name and file name.
-- `500 Internal Server Error`, body `ooops`: the lookup failed.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
 
 The `.deb` route answers 308 while the APK file route answers 302. The difference is accidental and is tracked in [#165](https://github.com/jdrouet/inapt/issues/165).
 
@@ -147,7 +147,7 @@ Path parameter: `arch`, an APK architecture name such as `x86_64`. The server do
 Returns the signed index: two concatenated gzip streams, a signature archive followed by the archive that holds `APKINDEX`. It lists the stored packages of that architecture.
 
 - `200 OK`, `Content-Type: application/gzip`. An architecture with no packages still returns a signed index with no entries.
-- `500 Internal Server Error`, body `unable to fetch APKINDEX`.
+- `500 Internal Server Error`, body `internal server error`: loading or building the signed index failed. The error is written to the server log only.
 
 ### GET /{arch}/{filename}
 
@@ -160,7 +160,7 @@ Redirects the client to the GitHub release asset.
 
 - `302 Found`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
 - `404 Not Found`, body `package not found`: no stored package matches `arch` and `filename`.
-- `500 Internal Server Error`, body `unable to fetch APK package`.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
 
 The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` gets the same responses as an APK download: normally `404` with the body `package not found`, or the `500` above if the lookup fails. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it. The 302 status is tracked with the 308 above in [#165](https://github.com/jdrouet/inapt/issues/165).
 

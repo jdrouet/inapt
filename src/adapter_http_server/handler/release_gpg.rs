@@ -14,7 +14,10 @@ where
     match state.apt_repository.release_gpg_signature().await {
         Ok(Some(value)) => Ok(value),
         Ok(None) => Err(ApiError::not_found("release not found")),
-        Err(err) => Err(ApiError::internal(err.to_string())),
+        Err(err) => {
+            tracing::error!(error = ?err, "unable to fetch release signature");
+            Err(ApiError::internal("unable to fetch release signature"))
+        }
     }
 }
 
