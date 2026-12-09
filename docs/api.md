@@ -131,7 +131,8 @@ Path parameters:
 Redirects the client to the GitHub release asset.
 
 - `308 Permanent Redirect`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
-- `404 Not Found`, body `package not found`: no stored package has this name and file name.
+- `404 Not Found`, body `package not found`: `file` ends in `.deb` and no stored package has this name and file name.
+- `404 Not Found`, body `not found`: `file` does not end in `.deb` and no stored package has this name and file name.
 - `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
 
 The `.deb` route answers 308 while the APK file route answers 302. The difference is accidental and is tracked in [#165](https://github.com/jdrouet/inapt/issues/165).
