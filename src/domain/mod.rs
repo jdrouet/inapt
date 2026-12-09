@@ -16,6 +16,9 @@ use md5::Digest as _;
 pub(crate) mod entity;
 pub(crate) mod prelude;
 
+// APT owns these URL roots (ADR 0004).
+const RESERVED_APK_ARCHITECTURES: [&str; 2] = ["dists", "pool"];
+
 /// One tar entry (header and padded data) without end-of-archive blocks. apk's
 /// tar reader rejects empty numeric fields, so uid, gid and mtime are set.
 fn apk_tar_entry(path: &str, data: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -161,6 +164,18 @@ where
 
             for asset in release.assets {
                 if let Some(package) = self.handle_apk_package(asset).await? {
+                    if RESERVED_APK_ARCHITECTURES.contains(&package.metadata.architecture.as_str())
+                    {
+                        tracing::warn!(
+                            repo.owner = %package.asset.repo_owner,
+                            repo.name = %package.asset.repo_name,
+                            release_id = package.asset.release_id,
+                            asset = %package.asset.filename,
+                            architecture = %package.metadata.architecture,
+                            "apk architecture collides with an APT path, skipping it"
+                        );
+                        continue;
+                    }
                     packages_to_insert.push(package);
                 }
             }
@@ -2407,6 +2422,182 @@ SHA256:
             config,
             package_source: mock_package_source,
             apk_extractor: mock_apk_extractor,
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: mock_release_tracker,
+            apk_package_store: mock_apk_store,
+        };
+
+        let result = ApkRepositoryWriter::synchronize(&service).await;
+        assert!(result.is_ok());
+    }
+
+    fn apk_test_asset(asset_id: u64) -> crate::domain::entity::ApkAsset {
+        crate::domain::entity::ApkAsset {
+            repo_owner: "owner".to_string(),
+            repo_name: "apkrepo".to_string(),
+            release_id: 1,
+            asset_id,
+            filename: format!("pkg-{asset_id}.apk"),
+            url: format!("http://example.com/pkg-{asset_id}.apk"),
+            size: 2048,
+            sha256: None,
+        }
+    }
+
+    fn apk_test_metadata(architecture: &str) -> crate::domain::entity::ApkMetadata {
+        crate::domain::entity::ApkMetadata {
+            name: "pkg".to_string(),
+            version: "1.0.0-r0".to_string(),
+            architecture: architecture.to_string(),
+            installed_size: 4096,
+            description: "A test package".to_string(),
+            url: "https://example.com".to_string(),
+            license: "MIT".to_string(),
+            origin: Some("pkg".to_string()),
+            maintainer: None,
+            build_date: None,
+            dependencies: vec![],
+            provides: vec![],
+            datahash: None,
+            checksum: "Q1test".to_string(),
+        }
+    }
+
+    fn apk_reserved_arch_config() -> Arc<Config> {
+        Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["owner/apkrepo".to_string()],
+        })
+    }
+
+    #[tokio::test]
+    async fn should_skip_apk_packages_with_reserved_architecture() {
+        use crate::domain::entity::ApkReleaseWithAssets;
+        use crate::domain::prelude::{
+            ApkRepositoryWriter, MockApkMetadataExtractor, MockApkPackageStore, MockPackageSource,
+            MockReleaseTracker, MockRsaSigner,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_repo| {
+                Box::pin(async {
+                    Ok(vec![ApkReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".to_string(),
+                        repo_name: "apkrepo".to_string(),
+                        assets: (10..14).map(apk_test_asset).collect(),
+                    }])
+                })
+            });
+        mock_package_source
+            .expect_fetch_apk()
+            .times(4)
+            .returning(|_asset| Box::pin(async { Ok(Some(temp_file::empty())) }));
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
+        mock_release_tracker
+            .expect_mark_releases_scanned()
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+
+        let calls = AtomicUsize::new(0);
+        let mut mock_apk_extractor = MockApkMetadataExtractor::new();
+        mock_apk_extractor
+            .expect_extract_metadata()
+            .returning(move |_path| {
+                let arch =
+                    ["dists", "pool", "Dists", "x86_64"][calls.fetch_add(1, Ordering::SeqCst)];
+                Box::pin(async move { Ok(apk_test_metadata(arch)) })
+            });
+
+        let mut mock_apk_store = MockApkPackageStore::new();
+        mock_apk_store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| Box::pin(async { Ok(None) }));
+        mock_apk_store
+            .expect_insert_apk_packages()
+            .withf(|packages| {
+                packages.len() == 2
+                    && packages[0].asset.asset_id == 12
+                    && packages[0].metadata.architecture == "Dists"
+                    && packages[1].asset.asset_id == 13
+                    && packages[1].metadata.architecture == "x86_64"
+            })
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let service = ApkRepositoryService {
+            config: apk_reserved_arch_config(),
+            package_source: mock_package_source,
+            apk_extractor: mock_apk_extractor,
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: mock_release_tracker,
+            apk_package_store: mock_apk_store,
+        };
+
+        let result = ApkRepositoryWriter::synchronize(&service).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_skip_cached_apk_package_with_reserved_architecture() {
+        use crate::domain::entity::{ApkPackage, ApkReleaseWithAssets};
+        use crate::domain::prelude::{
+            ApkRepositoryWriter, MockApkMetadataExtractor, MockApkPackageStore, MockPackageSource,
+            MockReleaseTracker, MockRsaSigner,
+        };
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_repo| {
+                Box::pin(async {
+                    Ok(vec![ApkReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".to_string(),
+                        repo_name: "apkrepo".to_string(),
+                        assets: vec![apk_test_asset(10)],
+                    }])
+                })
+            });
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
+        mock_release_tracker
+            .expect_mark_releases_scanned()
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+
+        let mut mock_apk_store = MockApkPackageStore::new();
+        mock_apk_store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| {
+                Box::pin(async {
+                    Ok(Some(ApkPackage {
+                        metadata: apk_test_metadata("pool"),
+                        asset: apk_test_asset(10),
+                    }))
+                })
+            });
+        mock_apk_store.expect_insert_apk_packages().times(0);
+
+        let service = ApkRepositoryService {
+            config: apk_reserved_arch_config(),
+            package_source: mock_package_source,
+            apk_extractor: MockApkMetadataExtractor::new(),
             rsa_signer: MockRsaSigner::new(),
             release_tracker: mock_release_tracker,
             apk_package_store: mock_apk_store,
