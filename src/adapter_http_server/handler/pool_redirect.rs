@@ -4,6 +4,10 @@ use axum::response::{IntoResponse, Response};
 
 use crate::adapter_http_server::{HealthCheck, ServerState};
 
+/// Redirects to the GitHub asset URL for a given Debian package.
+///
+/// Returns HTTP 308 (Permanent Redirect) pointing to the upstream download URL.
+/// Returns 404 `package not found` for a missing `.deb` name and `not found` for any other unmatched name.
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
     Path((_, name, filename)): Path<(String, String, String)>,
@@ -21,7 +25,14 @@ where
             tracing::error!(error = ?err, "something went wrong");
             super::ApiError::internal("ooops")
         })?;
-    let item = item.ok_or_else(|| super::ApiError::not_found("package not found"))?;
+    // Only `.deb` names look like a package request; anything else is an unknown path.
+    let item = item.ok_or_else(|| {
+        super::ApiError::not_found(if filename.ends_with(".deb") {
+            "package not found"
+        } else {
+            "not found"
+        })
+    })?;
     let location = HeaderValue::try_from(item.asset.url).map_err(|err| {
         tracing::error!(error = ?err, "invalid asset url");
         super::ApiError::internal("invalid asset url")
@@ -84,27 +95,66 @@ mod tests {
         }
     }
 
-    async fn call(url: &str) -> Response {
-        let pkg = package(url);
+    async fn call_with(
+        name: &'static str,
+        filename: &'static str,
+        found: Option<Package>,
+    ) -> Response {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
             .expect_package()
+            .withf(move |n, f| n == name && f == filename)
             .once()
-            .return_once(|_, _| Box::pin(async move { Ok(Some(pkg)) }));
+            .return_once(|_, _| Box::pin(async move { Ok(found) }));
         super::handler(
             State(ServerState {
                 apt_repository,
                 apk_repository: MockApkRepositoryService::new(),
                 health_checker: MockHealthCheck,
             }),
-            Path((
-                "t".to_string(),
-                "tool".to_string(),
-                "tool_1.0.0_amd64.deb".to_string(),
-            )),
+            Path(("t".to_string(), name.to_string(), filename.to_string())),
         )
         .await
         .into_response()
+    }
+
+    async fn call(url: &str) -> Response {
+        call_with("tool", "tool_1.0.0_amd64.deb", Some(package(url))).await
+    }
+
+    async fn body(response: Response) -> axum::body::Bytes {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn should_return_generic_not_found_when_filename_is_not_deb() {
+        let response = call_with("foo", "bar", None).await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(&body(response).await[..], b"not found");
+    }
+
+    #[tokio::test]
+    async fn should_return_not_found_when_package_missing() {
+        let response = call_with("tool", "nonexistent.deb", None).await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(&body(response).await[..], b"package not found");
+    }
+
+    #[tokio::test]
+    async fn should_redirect_when_asset_name_has_no_deb_suffix() {
+        let mut pkg = package("https://example.com/tool");
+        pkg.asset.filename = "tool".to_string();
+        let response = call_with("tool", "tool", Some(pkg)).await;
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::PERMANENT_REDIRECT
+        );
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "https://example.com/tool"
+        );
     }
 
     #[tokio::test]
