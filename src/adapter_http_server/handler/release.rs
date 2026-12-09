@@ -28,8 +28,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
     use axum::response::IntoResponse;
 
     use crate::adapter_http_server::HealthCheck;
@@ -83,29 +81,9 @@ mod tests {
         assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
     }
 
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn should_log_error_and_return_generic_body_when_lookup_fails() {
-        let logs = LogBuffer::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let logs = crate::tracing::testing::capture_logs();
 
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
@@ -139,7 +117,7 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert_eq!(body, "internal server error");
         assert!(!body.contains("/var/lib/inapt"));
-        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let logged = logs.text();
         assert!(logged.contains("loading release metadata"), "{logged}");
         assert!(logged.contains("permission denied"), "{logged}");
     }

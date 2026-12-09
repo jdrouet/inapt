@@ -145,6 +145,7 @@ mod tests {
     use axum::http::{StatusCode, Uri};
 
     use crate::domain::prelude::PackageSource;
+    use crate::tracing::testing::capture_logs;
 
     async fn client_for(app: Router) -> crate::adapter_github::Client {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -370,37 +371,10 @@ mod tests {
         assert!(client.fetch_apk(&apk).await.unwrap().is_none());
     }
 
-    #[derive(Clone, Default)]
-    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl LogBuffer {
-        fn assert_no_error_line(&self, streaming: &str) {
-            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
-            assert!(text.contains(streaming), "log capture is broken:\n{text}");
-            let errors = text.lines().filter(|l| l.contains(" ERROR ")).count();
-            assert_eq!(errors, 0, "failure was logged below the worker:\n{text}");
-        }
-    }
-
-    fn capture_logs() -> (LogBuffer, tracing::subscriber::DefaultGuard) {
-        let logs = LogBuffer::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
+    fn assert_no_error_line(text: &str, streaming: &str) {
+        assert!(text.contains(streaming), "log capture is broken:\n{text}");
+        let errors = text.lines().filter(|l| l.contains(" ERROR ")).count();
+        assert_eq!(errors, 0, "failure was logged below the worker:\n{text}");
     }
 
     fn bad_repo_config() -> std::sync::Arc<crate::domain::Config> {
@@ -457,7 +431,7 @@ mod tests {
     async fn should_log_no_error_when_listing_releases_fails() {
         use crate::domain::prelude::*;
 
-        let (logs, _guard) = capture_logs();
+        let logs = capture_logs();
         let client = client_for(
             Router::new()
                 .fallback(|| async { (StatusCode::FORBIDDEN, r#"{"message":"forbidden"}"#) }),
@@ -474,16 +448,16 @@ mod tests {
                 && err.contains("403 Forbidden"),
             "{err}"
         );
-        logs.assert_no_error_line("streaming apk releases");
+        assert_no_error_line(&logs.text(), "streaming apk releases");
 
-        let (logs, _guard) = capture_logs();
+        let logs = capture_logs();
         let apt = apt_service(client, MockReleaseTracker::new(), MockPackageStore::new());
         let err = apt.synchronize().await.unwrap_err().to_string();
         assert!(
             err.starts_with("synchronization failed: owner/bad: ") && err.contains("403 Forbidden"),
             "{err}"
         );
-        logs.assert_no_error_line("streaming releases");
+        assert_no_error_line(&logs.text(), "streaming releases");
     }
 
     fn one_release_with_forbidden_download(ext: &'static str) -> Router {
@@ -517,7 +491,7 @@ mod tests {
     async fn should_log_no_error_when_apk_download_fails() {
         use crate::domain::prelude::*;
 
-        let (logs, _guard) = capture_logs();
+        let logs = capture_logs();
         let client = client_for(one_release_with_forbidden_download("apk")).await;
         let mut store = MockApkPackageStore::new();
         store
@@ -533,14 +507,14 @@ mod tests {
                 && err.contains("403 Forbidden"),
             "{err}"
         );
-        logs.assert_no_error_line("streaming apk releases");
+        assert_no_error_line(&logs.text(), "streaming apk releases");
     }
 
     #[tokio::test]
     async fn should_log_no_error_when_deb_download_fails() {
         use crate::domain::prelude::*;
 
-        let (logs, _guard) = capture_logs();
+        let logs = capture_logs();
         let client = client_for(one_release_with_forbidden_download("deb")).await;
         let mut store = MockPackageStore::new();
         store
@@ -555,6 +529,6 @@ mod tests {
             err.starts_with("synchronization failed: owner/bad: ") && err.contains("403 Forbidden"),
             "{err}"
         );
-        logs.assert_no_error_line("streaming releases");
+        assert_no_error_line(&logs.text(), "streaming releases");
     }
 }

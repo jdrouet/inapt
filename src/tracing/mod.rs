@@ -292,3 +292,47 @@ impl TracingProvider {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Logs captured on this thread until the value is dropped.
+    pub(crate) struct CapturedLogs {
+        buffer: LogBuffer,
+        _guard: ::tracing::subscriber::DefaultGuard,
+    }
+
+    impl CapturedLogs {
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.buffer.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    pub(crate) fn capture_logs() -> CapturedLogs {
+        let buffer = LogBuffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        CapturedLogs {
+            _guard: ::tracing::subscriber::set_default(subscriber),
+            buffer,
+        }
+    }
+}
