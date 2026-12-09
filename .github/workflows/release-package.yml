@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g., 0.1.0)"
+        description: "Release tag to publish (e.g., v0.1.0); run the workflow from that same tag"
         required: true
         type: string
   push:
@@ -134,16 +134,29 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # A dispatch must run from the release tag, so the image holds that tag's code.
+      - name: check dispatch ref matches version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/tags/v${VERSION#v}" ]]; then
+            echo "::error::Run this workflow from the tag matching the version input (e.g. v0.1.0)"
+            exit 1
+          fi
+
       - name: extract metadata for Docker
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          # latest follows tag pushes only, so re-running an older release cannot roll it back.
+          flavor: |
+            latest=${{ github.event_name == 'push' && 'auto' || 'false' }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: create manifest list and push
         working-directory: ${{ runner.temp }}/digests
