@@ -232,7 +232,8 @@ async fn start_inapt_container(
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
 
-    let config_content = e2e_config::create_test_config(3000);
+    let github_token = std::env::var("GITHUB_TOKEN").ok();
+    let config_content = e2e_config::create_test_config(3000, github_token.as_deref());
 
     let temp_dir = tempfile::tempdir()?;
     let config_path = temp_dir.path().join("config.toml");

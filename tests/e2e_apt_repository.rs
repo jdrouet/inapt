@@ -248,7 +248,9 @@ async fn start_inapt_container(
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
-    let config_content = e2e_config::create_test_config(3000, repository, github_extra);
+    let github_token = std::env::var("GITHUB_TOKEN").ok();
+    let config_content =
+        e2e_config::create_test_config(3000, repository, github_extra, github_token.as_deref());
 
     // Create a temp directory for the config
     let temp_dir = tempfile::tempdir()?;

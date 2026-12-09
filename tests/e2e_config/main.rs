@@ -14,7 +14,8 @@ fn parse(config: &str) -> anyhow::Result<inapt::Config> {
 
 #[test]
 fn should_parse_when_loading_the_apt_e2e_config() {
-    parse(&apt::create_test_config(3000, "jdrouet/inapt", "")).expect("apt e2e config must parse");
+    parse(&apt::create_test_config(3000, "jdrouet/inapt", "", None))
+        .expect("apt e2e config must parse");
 }
 
 #[test]
@@ -23,11 +24,45 @@ fn should_parse_when_loading_the_apt_e2e_config_with_github_overrides() {
         3000,
         "does-not/exist",
         "timeout = 10\nmax_retry = 0",
+        None,
     ))
     .expect("apt e2e config with github overrides must parse");
 }
 
 #[test]
 fn should_parse_when_loading_the_apk_e2e_config() {
-    parse(&apk::create_test_config(3000)).expect("apk e2e config must parse");
+    parse(&apk::create_test_config(3000, None)).expect("apk e2e config must parse");
+}
+
+fn github_token(config: &str) -> Option<String> {
+    let table = toml::from_str::<toml::Table>(config).expect("config must be valid toml");
+    table["github"].get("token")?.as_str().map(str::to_owned)
+}
+
+#[test]
+fn should_set_the_github_token_only_when_one_is_given_in_the_apt_e2e_config() {
+    let token = r#"tok"en\'x"#;
+    let config = apt::create_test_config(3000, "jdrouet/inapt", "", Some(token));
+    parse(&config).expect("apt e2e config with a token must parse");
+    assert_eq!(github_token(&config).as_deref(), Some(token));
+
+    for none in [None, Some("")] {
+        let config = apt::create_test_config(3000, "jdrouet/inapt", "", none);
+        parse(&config).expect("apt e2e config without a token must parse");
+        assert_eq!(github_token(&config), None);
+    }
+}
+
+#[test]
+fn should_set_the_github_token_only_when_one_is_given_in_the_apk_e2e_config() {
+    let token = r#"tok"en\'x"#;
+    let config = apk::create_test_config(3000, Some(token));
+    parse(&config).expect("apk e2e config with a token must parse");
+    assert_eq!(github_token(&config).as_deref(), Some(token));
+
+    for none in [None, Some("")] {
+        let config = apk::create_test_config(3000, none);
+        parse(&config).expect("apk e2e config without a token must parse");
+        assert_eq!(github_token(&config), None);
+    }
 }
