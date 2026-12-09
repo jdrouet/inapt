@@ -159,13 +159,13 @@ apk requests the index for the client's own architecture, for example `http://lo
 
 | Section | Key | Description | Default |
 |---------|-----|-------------|---------|
-| `core` | `origin` | Repository origin field | |
-| `core` | `label` | Repository label | |
-| `core` | `suite` | Distribution suite (e.g., stable) | |
-| `core` | `version` | Repository version | |
-| `core` | `codename` | Distribution codename | |
-| `core` | `description` | Repository description | |
-| `core` | `repositories` | List of GitHub repos (owner/repo) | |
+| `core` | `origin` | Repository origin field | `GitHub releases` |
+| `core` | `label` | Repository label | `Debian` |
+| `core` | `suite` | Distribution suite (e.g., stable) | `stable` |
+| `core` | `version` | Repository version | `0.1.0` |
+| `core` | `codename` | Distribution codename | `cucumber` |
+| `core` | `description` | Repository description | `GitHub releases proxy` |
+| `core` | `repositories` | List of GitHub repos (owner/repo) | `[]` |
 | `github` | `base_url` | GitHub API URL | `https://api.github.com` |
 | `github` | `token` | GitHub token (optional). Without it, GitHub allows 60 API requests per hour per IP | |
 | `github` | `max_retry` | Max HTTP retries | `5` |
