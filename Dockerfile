@@ -47,9 +47,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && update-ca-certificates
 
-ENV ADDRESS=0.0.0.0
-ENV PORT=3000
-
 COPY --from=builder /code/target/release/inapt /usr/local/bin/inapt
 
 ENTRYPOINT ["/usr/local/bin/inapt"]

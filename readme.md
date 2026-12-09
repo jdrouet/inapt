@@ -276,8 +276,13 @@ spec:
 
 ### Using Docker Compose
 
+This starts a local demo, not a production setup. It serves the `.deb` assets that `jdrouet/inapt` publishes, using `package/config.toml`.
+
 ```bash
-docker-compose up
+docker compose up -d --build
+docker compose logs -f inapt   # wait for "apt synchro completed"
+docker compose run --rm runner apt-get update
+docker compose down
 ```
 
 ### Manual Docker Build
