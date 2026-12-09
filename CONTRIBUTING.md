@@ -231,7 +231,7 @@ Dependabot checks the actions weekly and updates the SHA and the comment togethe
 - While the pinned SHA is still the `v1` commit, Dependabot opens no PR, even when `master` has newer commits.
 - When `v1` moves, the pinned SHA loses its tag. Dependabot then opens a PR that bumps it to the latest commit on `master` and keeps the `# v1` comment. That commit can be ahead of `v1`.
 
-When you review that PR, check the commit it targets. If it is ahead of `v1`, replace it with the commit `v1` points to, which `git ls-remote https://github.com/dtolnay/rust-toolchain refs/tags/v1` prints. A pin on an untagged commit gets a Dependabot PR for every new `master` commit.
+When you review that PR, compare the commit it targets with the commit `v1` points to, which `git ls-remote https://github.com/dtolnay/rust-toolchain refs/tags/v1` prints. If they differ, replace the SHA with the `v1` commit: a pin on an untagged commit keeps getting Dependabot PRs whenever `master` moves.
 
 ### Commit Message Format
 
