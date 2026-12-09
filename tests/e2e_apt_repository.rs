@@ -600,9 +600,8 @@ async fn test_apt_get_update_against_inapt_repository() {
             start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
         inapt_container_id = Some(container_id.clone());
 
-        // Give the server more time to sync from GitHub
         println!("Waiting for inapt to sync packages from GitHub...");
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        wait_for_log(&docker, &container_id, "apt synchro completed").await?;
 
         // Run the APT client test
         run_apt_client_test(&docker, &net_id, &server_hostname, test_name, "").await?;
@@ -639,9 +638,8 @@ async fn test_apt_get_update_with_by_hash() {
             start_inapt_container(&docker, &net_id, test_name, "jdrouet/inapt", "").await?;
         inapt_container_id = Some(container_id.clone());
 
-        // Give the server time to sync
         println!("Waiting for inapt to sync packages from GitHub...");
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        wait_for_log(&docker, &container_id, "apt synchro completed").await?;
 
         // Check if server is still running
         let server_info = docker.inspect_container(&container_id, None).await?;

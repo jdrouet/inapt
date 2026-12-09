@@ -560,6 +560,42 @@ async fn cleanup(docker: &Docker, inapt_container_id: Option<&str>, test_name: &
     }
 }
 
+/// Poll the container logs until `needle` appears, failing with the latest logs on timeout.
+async fn wait_for_log(docker: &Docker, container_id: &str, needle: &str) -> Result<()> {
+    let mut logs = String::new();
+    let poll = async {
+        loop {
+            let mut stream = docker.logs(
+                container_id,
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    ..Default::default()
+                }),
+            );
+            logs.clear();
+            while let Some(Ok(output)) = stream.next().await {
+                logs.push_str(&output.to_string());
+            }
+            if logs.contains(needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(90), poll)
+        .await
+        .is_err()
+    {
+        bail!(
+            "timed out waiting for {:?} in server logs:\n{}",
+            needle,
+            logs
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn should_update_apk_index_from_inapt_repository() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
@@ -579,7 +615,7 @@ async fn should_update_apk_index_from_inapt_repository() {
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        wait_for_log(&docker, &container_id, "apk synchro completed").await?;
 
         run_apk_client_test(
             &docker,
