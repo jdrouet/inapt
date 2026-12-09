@@ -35,13 +35,17 @@ const EMPTY_BZ2: &[u8] = &[
     0x00, 0x00, 0x00, 0x00, // padding
 ];
 
-/// Empty xz content
+/// Valid empty xz stream (no integrity check) that decompresses to empty content
 const EMPTY_XZ: &[u8] = &[
-    0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, // magic number
-    0x00, 0x00, // stream flags
-    0xff, 0x12, 0xd9, 0x41, // CRC32 of stream flags
-    0x00, // block header (empty)
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5a, // stream footer
+    0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, // stream header magic
+    0x00, 0x00, // stream flags (check: none)
+    0xff, 0x12, 0xd9, 0x41, // stream header CRC32
+    0x00, 0x00, 0x00, 0x00, // index (no records)
+    0x1c, 0xdf, 0x44, 0x21, // index CRC32
+    0x06, 0x72, 0x9e, 0x7a, // stream footer CRC32
+    0x01, 0x00, 0x00, 0x00, // backward size
+    0x00, 0x00, // stream footer flags
+    0x59, 0x5a, // stream footer magic
 ];
 
 /// Compression format for translation files
@@ -129,8 +133,7 @@ where
             ([(header::CONTENT_TYPE, "application/x-bzip2")], EMPTY_BZ2).into_response()
         }
         Compression::Xz => {
-            // We don't support xz compression for dynamic content
-            // APT will fall back to .gz or plain
+            // Translation content is never xz-encoded; always serve the empty stream
             ([(header::CONTENT_TYPE, "application/x-xz")], EMPTY_XZ).into_response()
         }
     })
@@ -303,6 +306,14 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "application/x-xz"
         );
+
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut xz2::read::XzDecoder::new(&body[..]), &mut decoded)
+            .expect("body must be a valid xz stream");
+        assert!(decoded.is_empty());
     }
 
     #[tokio::test]
