@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use anyhow::Context as _;
 use flate2::{Compression, write::GzEncoder};
 
 // md-5 and sha2 are on different digest versions, so each Digest trait must be
@@ -82,7 +83,12 @@ where
             tracing::debug!("apk package already known, using cached value");
             return Ok(Some(package));
         }
-        let Some(apk_file) = self.package_source.fetch_apk(&asset).await? else {
+        let Some(apk_file) = self
+            .package_source
+            .fetch_apk(&asset)
+            .await
+            .with_context(|| format!("unable to download {}", asset.filename))?
+        else {
             tracing::warn!(
                 repo.owner = %asset.repo_owner,
                 repo.name = %asset.repo_name,
@@ -516,7 +522,12 @@ where
             tracing::debug!("package already known, using cached value");
             return Ok(Some(package));
         }
-        let Some(deb_file) = self.package_source.fetch_deb(&asset).await? else {
+        let Some(deb_file) = self
+            .package_source
+            .fetch_deb(&asset)
+            .await
+            .with_context(|| format!("unable to download {}", asset.filename))?
+        else {
             tracing::warn!(
                 repo.owner = %asset.repo_owner,
                 repo.name = %asset.repo_name,

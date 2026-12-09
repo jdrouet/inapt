@@ -460,7 +460,7 @@ mod tests {
         assert_no_error_line(&logs.text(), "streaming releases");
     }
 
-    fn one_release_with_forbidden_download(ext: &'static str) -> Router {
+    fn one_release(ext: &'static str) -> Router {
         let releases = move |headers: axum::http::HeaderMap, uri: Uri| async move {
             let host = headers.get("host").unwrap().to_str().unwrap().to_string();
             if uri
@@ -468,15 +468,13 @@ mod tests {
                 .is_some_and(|q| q.split('&').any(|p| p == "page=1"))
             {
                 format!(
-                    r#"[{{"id":1,"draft":false,"prerelease":false,"assets":[{{"id":1,"name":"a.{ext}","size":1,"browser_download_url":"http://{host}/owner/bad/releases/download/v1/a.{ext}"}}]}}]"#
+                    r#"[{{"id":1,"draft":false,"prerelease":false,"assets":[{{"id":1,"name":"pkg.{ext}","size":1,"browser_download_url":"http://{host}/owner/bad/releases/download/v1/a.{ext}"}}]}}]"#
                 )
             } else {
                 "[]".to_string()
             }
         };
-        Router::new()
-            .route("/repos/owner/bad/releases", axum::routing::get(releases))
-            .fallback(|| async { (StatusCode::FORBIDDEN, "forbidden") })
+        Router::new().route("/repos/owner/bad/releases", axum::routing::get(releases))
     }
 
     fn unscanned_tracker() -> crate::domain::prelude::MockReleaseTracker {
@@ -492,7 +490,7 @@ mod tests {
         use crate::domain::prelude::*;
 
         let logs = capture_logs();
-        let client = client_for(one_release_with_forbidden_download("apk")).await;
+        let client = client_for(one_release("apk").fallback(forbidden)).await;
         let mut store = MockApkPackageStore::new();
         store
             .expect_find_apk_package_by_asset_id()
@@ -515,7 +513,7 @@ mod tests {
         use crate::domain::prelude::*;
 
         let logs = capture_logs();
-        let client = client_for(one_release_with_forbidden_download("deb")).await;
+        let client = client_for(one_release("deb").fallback(forbidden)).await;
         let mut store = MockPackageStore::new();
         store
             .expect_find_package_by_asset_id()
@@ -530,5 +528,71 @@ mod tests {
             "{err}"
         );
         assert_no_error_line(&logs.text(), "streaming releases");
+    }
+
+    #[tokio::test]
+    async fn should_name_repository_and_file_when_download_fails() {
+        use crate::domain::prelude::*;
+
+        let cut = || async {
+            axum::body::Body::from_stream(futures::stream::iter([
+                Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"a")),
+                Err(std::io::Error::other("cut")),
+            ]))
+        };
+        for ext in ["deb", "apk"] {
+            let cases: [(Router, &str); 3] = [
+                (
+                    one_release(ext)
+                        .fallback(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+                    "500 Internal Server Error",
+                ),
+                (
+                    one_release(ext).fallback(three_bytes),
+                    "downloaded 3 bytes, expected 1",
+                ),
+                (one_release(ext).fallback(cut), ""),
+            ];
+            for (app, cause) in cases {
+                let logs = capture_logs();
+                let client = client_for(app).await;
+                let (prefix, streaming, err) = if ext == "apk" {
+                    let mut store = MockApkPackageStore::new();
+                    store
+                        .expect_find_apk_package_by_asset_id()
+                        .returning(|_| Box::pin(async { Ok(None) }));
+                    let err = apk_service(client, unscanned_tracker(), store)
+                        .synchronize()
+                        .await;
+                    (
+                        "apk synchronization failed: ",
+                        "streaming apk releases",
+                        err,
+                    )
+                } else {
+                    let mut store = MockPackageStore::new();
+                    store
+                        .expect_find_package_by_asset_id()
+                        .returning(|_| Box::pin(async { None }));
+                    let err = apt_service(client, unscanned_tracker(), store)
+                        .synchronize()
+                        .await;
+                    ("synchronization failed: ", "streaming releases", err)
+                };
+                let err = err.unwrap_err().to_string();
+                assert!(
+                    err.starts_with(&format!(
+                        "{prefix}owner/bad: unable to download pkg.{ext}: "
+                    )),
+                    "{ext} {cause:?}: {err}"
+                );
+                assert!(err.contains(cause), "{ext} {cause:?}: {err}");
+                assert!(
+                    !err.contains("bytes, expected") || cause.contains("bytes, expected"),
+                    "{ext}: {err}"
+                );
+                assert_no_error_line(&logs.text(), streaming);
+            }
+        }
     }
 }
