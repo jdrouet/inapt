@@ -57,12 +57,17 @@ impl Config {
             .add_storage_encryption_subkey()
             .generate()?;
 
-        let mut output = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.private_key_path)
-            .context("unable to create file")?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Owner-only: the key signs the repository. umask can only clear bits, so the file is at most 0600.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut output = options.open(&self.private_key_path).with_context(|| {
+            format!(
+                "unable to create PGP private key file {}",
+                self.private_key_path.display()
+            )
+        })?;
         cert.as_tsk().armored().serialize(&mut output)?;
         output
             .flush()
@@ -234,12 +239,21 @@ mod tests {
         let mut file = std::fs::File::create(&key_path).unwrap();
         cert.as_tsk().armored().serialize(&mut file).unwrap();
         drop(file);
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        #[cfg(unix)]
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let before = std::fs::read(&key_path).unwrap();
 
         assert!(config(&key_path).build().is_ok());
 
         assert!(!pub_path.exists());
         assert_eq!(std::fs::read(&key_path).unwrap(), before);
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 
     #[test]
@@ -257,6 +271,25 @@ mod tests {
         assert!(format!("{err:#}").contains("already exists"));
         assert_eq!(std::fs::read(&pub_path).unwrap(), b"sentinel");
         assert!(!key_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_write_private_key_owner_only_and_public_key_as_before() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.asc");
+        let pub_path = dir.path().join("key.asc.pub");
+        let control_path = dir.path().join("control");
+
+        assert!(config(&key_path).build().is_ok());
+        std::fs::File::create(&control_path).unwrap();
+
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&key_path), 0o600);
+        assert_eq!(mode(&pub_path), mode(&control_path));
     }
 
     #[cfg(unix)]
