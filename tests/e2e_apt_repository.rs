@@ -15,8 +15,9 @@ use bollard::query_parameters::{
     CreateContainerOptions, DownloadFromContainerOptionsBuilder, LogsOptions,
     RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::io::Read;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -307,8 +308,8 @@ async fn test_apt_get_update_against_inapt_repository() {
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
 
-    // Cleanup runs on any returned error
-    let result = async {
+    // Cleanup runs on any returned error or panic, which is re-raised afterwards
+    let result = AssertUnwindSafe(async {
         // Build the inapt image and pull Debian image
         build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
@@ -346,7 +347,8 @@ async fn test_apt_get_update_against_inapt_repository() {
         .await?;
 
         Ok::<(), anyhow::Error>(())
-    }
+    })
+    .catch_unwind()
     .await;
 
     // Cleanup
@@ -354,7 +356,7 @@ async fn test_apt_get_update_against_inapt_repository() {
     // The container bind-mounts this dir, so remove it only after cleanup
     drop(config_dir);
 
-    // Propagate error after cleanup
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     result.and(cleanup_result).expect("E2E test failed");
 }
 
@@ -366,7 +368,7 @@ async fn test_apt_get_update_with_by_hash() {
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
 
-    let result = async {
+    let result = AssertUnwindSafe(async {
         // Build the inapt image and pull Debian image
         build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
@@ -431,12 +433,14 @@ async fn test_apt_get_update_with_by_hash() {
         run_by_hash_verification_test(&docker, &net_id, &server_hostname, test_name).await?;
 
         Ok::<(), anyhow::Error>(())
-    }
+    })
+    .catch_unwind()
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
 
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     result.and(cleanup_result).expect("E2E by-hash test failed");
 }
 
@@ -760,14 +764,15 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
 
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
+    let mut keys_dir: Option<TempDir> = None;
 
-    let result = async {
+    let result = AssertUnwindSafe(async {
         build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
 
-        let keys = tempfile::tempdir()?;
+        let keys = keys_dir.insert(tempfile::tempdir()?);
         let (public_key, private_key) = generate_key(keys.path())?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
@@ -797,12 +802,15 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         .await?;
 
         Ok::<(), anyhow::Error>(())
-    }
+    })
+    .catch_unwind()
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
+    drop(keys_dir);
 
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     result
         .and(cleanup_result)
         .expect("E2E fresh-install test failed");
@@ -835,8 +843,9 @@ async fn test_apt_get_update_with_server_generated_key() {
 
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
+    let mut keys_dir: Option<TempDir> = None;
 
-    let result = async {
+    let result = AssertUnwindSafe(async {
         build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
@@ -864,7 +873,7 @@ async fn test_apt_get_update_with_server_generated_key() {
             public_key.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"),
             "published key is not an armored public key"
         );
-        let keys = tempfile::tempdir()?;
+        let keys = keys_dir.insert(tempfile::tempdir()?);
         let public_key_path = keys.path().join("server.asc");
         std::fs::write(&public_key_path, public_key)?;
 
@@ -880,12 +889,15 @@ async fn test_apt_get_update_with_server_generated_key() {
         .await?;
 
         Ok::<(), anyhow::Error>(())
-    }
+    })
+    .catch_unwind()
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
+    drop(keys_dir);
 
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     result
         .and(cleanup_result)
         .expect("E2E generated-key test failed");
