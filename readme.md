@@ -1,28 +1,20 @@
 # inapt
 
-A minimal Debian/Ubuntu APT repository proxy written in Rust. It exposes a valid APT repository structure over HTTP while sourcing `.deb` packages directly from GitHub Release assets. Useful for distributing packages without hosting your own artifact storage.
+A minimal repository proxy written in Rust. It serves an APT repository (Debian/Ubuntu) and an APK repository (Alpine) over HTTP, built from the `.deb` and `.apk` assets attached to GitHub Releases. inapt builds the indexes itself and redirects package downloads to GitHub. Useful for distributing packages without hosting your own artifact storage.
 
 ## Features
 
-- **Full APT Repository Structure**: Exposes standard Debian repository endpoints:
-  - `dists/<suite>/Release` - Repository metadata
-  - `dists/<suite>/InRelease` - Signed repository metadata
-  - `dists/<suite>/Release.gpg` - Detached GPG signature
-  - `dists/<suite>/<component>/binary-<arch>/Packages(.gz)` - Package indices
-  - `dists/<suite>/<component>/binary-<arch>/by-hash/SHA256/<hash>` - By-hash index retrieval
-  - `dists/<suite>/<component>/i18n/Translation-<lang>(.gz|.bz2|.xz)` - Package descriptions
-  - `pool/main/.../*.deb` - Package downloads (302 redirects to GitHub)
-  - Full HTTP API reference: [docs/api.md](docs/api.md)
+- **APT and APK repositories**: One process, one configuration and one database serve both formats from the same GitHub Releases. The APT repository lives under `/dists/stable/` and `/pool/`. The APK repository sits at the URL root, one directory per architecture (`/{arch}/APKINDEX.tar.gz`). Full HTTP API reference: [docs/api.md](docs/api.md)
 
-- **GPG Signing**: Full support for signed releases with `InRelease` and `Release.gpg`
+- **Signing**: APT clients get an InRelease file and a Release.gpg signature, both made with an OpenPGP key. APK clients get an APKINDEX archive signed with a separate RSA key.
 
-- **By-Hash Support**: Implements `Acquire-By-Hash` for atomic index updates
+- **APT By-Hash Support**: Implements `Acquire-By-Hash` for atomic index updates
 
-- **Translation Files**: Serves `Translation-en` files with package descriptions in multiple compression formats (gzip, bzip2, xz)
+- **APT Translation Files**: Serves `Translation-en` files with package descriptions in multiple compression formats (gzip, bzip2, xz)
 
 - **GitHub Integration**:
-  - Dynamically builds Packages and Release metadata from GitHub Release assets
-  - 302 redirects `.deb` downloads to GitHub (leverages GitHub CDN)
+  - Builds the APT Packages and Release files and the APK APKINDEX from GitHub Release assets
+  - Redirects package downloads to GitHub (leverages GitHub CDN)
   - Supports multiple repositories
   - Optional authentication for private repositories and higher rate limits
 
@@ -46,6 +38,10 @@ Extract the public key to share with users:
 # The public key is printed first in the output
 head -n 20 resources/private-key.pem > public-key.asc
 ```
+
+The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
+
+Keep this file. If it is lost, inapt generates a new key at the next startup, and every Alpine client must then trust the new public key.
 
 ### 2. Configure
 
@@ -72,6 +68,10 @@ port = 3000
 [pgp_cipher]
 private_key_path = "resources/private-key.pem"
 # passphrase = "optional-passphrase"
+
+[rsa_signer]
+private_key_path = "resources/rsa-private-key.pem"
+# key_name = "inapt.rsa.pub"
 
 [sqlite]
 path = "inapt.db"
@@ -114,6 +114,30 @@ echo "deb [trusted=yes] http://localhost:3000 stable main" | \
   sudo tee /etc/apt/sources.list.d/inapt.list
 ```
 
+### 5. Configure APK (Alpine) client
+
+inapt does not serve the APK public key over HTTP, so you must copy it to each client. On the server, export the public key from the APK signing key in the PEM format that apk reads:
+
+```bash
+openssl rsa -in resources/rsa-private-key.pem -pubout -out inapt.rsa.pub
+```
+
+On the Alpine client, as root, trust the key and add the repository:
+
+```sh
+# Trust the key. The file name must equal rsa_signer.key_name (default: inapt.rsa.pub)
+cp inapt.rsa.pub /etc/apk/keys/inapt.rsa.pub
+
+# Add the repository: the server root URL, with no path
+echo "http://localhost:3000" >> /etc/apk/repositories
+
+# Update and install
+apk update
+apk add mypackage
+```
+
+apk requests the index for the client's own architecture, for example `http://localhost:3000/x86_64/APKINDEX.tar.gz`. That index lists only packages whose architecture has exactly that name. APT and APK name the same CPU differently (`amd64` and `x86_64`, `arm64` and `aarch64`), and inapt does not translate between them.
+
 ## Configuration Reference
 
 ### Configuration File (TOML)
@@ -135,6 +159,8 @@ echo "deb [trusted=yes] http://localhost:3000 stable main" | \
 | `http_server` | `port` | Bind port | `3000` |
 | `pgp_cipher` | `private_key_path` | Path to GPG private key | |
 | `pgp_cipher` | `passphrase` | Key passphrase (optional) | |
+| `rsa_signer` | `private_key_path` | Path to the APK signing key (RSA, PKCS#1 PEM). Generated at startup if the file is missing | |
+| `rsa_signer` | `key_name` | Key file name that clients store under `/etc/apk/keys/` | `inapt.rsa.pub` |
 | `sqlite` | `path` | SQLite database path | |
 | `worker` | `interval` | Sync interval (seconds) | `43200` (12h) |
 
