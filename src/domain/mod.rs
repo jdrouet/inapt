@@ -542,7 +542,7 @@ where
             builder.insert(package);
         }
         let release = builder.build::<C>()?;
-        self.release_storage.insert_release(release).await;
+        self.release_storage.insert_release(release).await?;
         Ok(())
     }
 
@@ -1158,7 +1158,7 @@ SHA256:
         let mut mock_release_store = MockReleaseStore::new();
         mock_release_store
             .expect_insert_release()
-            .returning(|_entry| Box::pin(async {}));
+            .returning(|_entry| Box::pin(async { Ok(()) }));
 
         let mut mock_release_tracker = MockReleaseTracker::new();
         // No releases are scanned yet
@@ -1317,7 +1317,7 @@ SHA256:
                     && release.architectures[0].packages.is_empty()
             })
             .times(1)
-            .returning(|_| Box::pin(async {}));
+            .returning(|_| Box::pin(async { Ok(()) }));
 
         let service = single_failing_repository_service(mock_release_store);
         let result = AptRepositoryWriter::synchronize(&service).await;
@@ -1421,7 +1421,7 @@ SHA256:
                 })
             })
             .times(1)
-            .returning(|_| Box::pin(async {}));
+            .returning(|_| Box::pin(async { Ok(()) }));
 
         let service = AptRepositoryService {
             config,
@@ -1479,6 +1479,41 @@ SHA256:
             err,
             "synchronization failed: owner/bad: rate limited; release rebuild: db down"
         );
+    }
+
+    #[tokio::test]
+    async fn should_fail_sync_when_release_save_fails() {
+        let config =
+            Arc::new(toml::from_str::<Config>(r#"repositories = ["owner/good"]"#).unwrap());
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_releases_with_assets()
+            .returning(|_| Box::pin(async { Ok(vec![]) }));
+        let mut mock_package_store = MockPackageStore::new();
+        mock_package_store
+            .expect_list_all_packages()
+            .returning(|| Box::pin(async { Ok(vec![]) }));
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_insert_release()
+            .times(1)
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("disk full")) }));
+
+        let service = AptRepositoryService {
+            config,
+            clock: PhantomData::<UniqueClock>,
+            package_source: mock_package_source,
+            release_storage: mock_release_store,
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: MockReleaseTracker::new(),
+            package_store: mock_package_store,
+        };
+        let err = AptRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "synchronization failed: release rebuild: disk full");
     }
 
     // AptRepositoryReader tests
@@ -1931,7 +1966,7 @@ SHA256:
         let mut mock_release_store = MockReleaseStore::new();
         mock_release_store
             .expect_insert_release()
-            .returning(|_| Box::pin(async {}));
+            .returning(|_| Box::pin(async { Ok(()) }));
 
         let mut mock_deb_extractor = MockDebMetadataExtractor::new();
         mock_deb_extractor
@@ -2042,7 +2077,7 @@ SHA256:
                         == "existing-pkg"
             })
             .times(1)
-            .returning(|_| Box::pin(async {}));
+            .returning(|_| Box::pin(async { Ok(()) }));
 
         let service = AptRepositoryService {
             config,

@@ -411,7 +411,7 @@ mod tests {
             .returning(|| Box::pin(async { None }));
         releases
             .expect_insert_release()
-            .returning(|_| Box::pin(async {}));
+            .returning(|_| Box::pin(async { Ok(()) }));
         packages
             .expect_list_all_packages()
             .returning(|| Box::pin(async { Ok(vec![]) }));

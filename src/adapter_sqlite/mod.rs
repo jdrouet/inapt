@@ -441,7 +441,7 @@ impl SqliteStorage {
 
     /// Insert release metadata row into the database
     #[tracing::instrument(
-        skip(pool, entry, now),
+        skip(conn, entry, now),
         fields(
             db.system = "sqlite",
             db.statement = SQL_INSERT_RELEASE_METADATA,
@@ -450,7 +450,7 @@ impl SqliteStorage {
         )
     )]
     async fn insert_release_metadata_row(
-        pool: &SqlitePool,
+        conn: &mut sqlx::SqliteConnection,
         entry: &ReleaseMetadata,
         now: &str,
     ) -> anyhow::Result<i64> {
@@ -466,7 +466,7 @@ impl SqliteStorage {
             .bind(&components_json)
             .bind(entry.description.as_ref())
             .bind(now)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
 
         Ok(result.last_insert_rowid())
@@ -474,7 +474,7 @@ impl SqliteStorage {
 
     /// Insert architecture metadata rows into the database
     #[tracing::instrument(
-        skip(pool, architectures),
+        skip(conn, architectures),
         fields(
             db.system = "sqlite",
             db.statement = SQL_INSERT_ARCHITECTURE_METADATA,
@@ -483,7 +483,7 @@ impl SqliteStorage {
         )
     )]
     async fn insert_architecture_metadata_rows(
-        pool: &SqlitePool,
+        conn: &mut sqlx::SqliteConnection,
         release_metadata_id: i64,
         architectures: &[ArchitectureMetadata],
     ) -> anyhow::Result<()> {
@@ -504,7 +504,7 @@ impl SqliteStorage {
                 .push_bind(arch.compressed_size as i64);
         });
 
-        query_builder.build().execute(pool).await?;
+        query_builder.build().execute(&mut *conn).await?;
 
         Ok(())
     }
@@ -513,12 +513,15 @@ impl SqliteStorage {
     async fn save_release_to_db(&self, entry: &ReleaseMetadata) -> anyhow::Result<i64> {
         let now = Utc::now().to_rfc3339();
 
+        let mut tx = self.pool.begin().await?;
+
         // Insert release_metadata
-        let release_id = Self::insert_release_metadata_row(&self.pool, entry, &now).await?;
+        let release_id = Self::insert_release_metadata_row(&mut tx, entry, &now).await?;
 
         // Batch insert architecture_metadata
-        Self::insert_architecture_metadata_rows(&self.pool, release_id, &entry.architectures)
-            .await?;
+        Self::insert_architecture_metadata_rows(&mut tx, release_id, &entry.architectures).await?;
+
+        tx.commit().await?;
 
         Ok(release_id)
     }
@@ -871,15 +874,16 @@ impl crate::domain::prelude::ApkPackageStore for SqliteStorage {
 }
 
 impl crate::domain::prelude::ReleaseStore for SqliteStorage {
-    async fn insert_release(&self, entry: ReleaseMetadata) {
-        // Save to database
-        if let Err(err) = self.save_release_to_db(&entry).await {
-            tracing::error!(error = ?err, "failed to save release metadata to database");
-        }
+    async fn insert_release(&self, entry: ReleaseMetadata) -> anyhow::Result<()> {
+        use anyhow::Context as _;
 
-        // Update cache
+        self.save_release_to_db(&entry)
+            .await
+            .context("saving release metadata")?;
+
         let mut cache = self.release_cache.write().await;
         *cache = Some(entry);
+        Ok(())
     }
 
     async fn find_latest_release(&self) -> Option<ReleaseMetadata> {
@@ -1153,7 +1157,7 @@ mod tests {
                 description: "Test repo".into(),
                 translation: Default::default(),
             };
-            storage.insert_release(metadata).await;
+            storage.insert_release(metadata).await.unwrap();
 
             // Should be cached
             let found = storage.find_latest_release().await;
@@ -1207,7 +1211,7 @@ mod tests {
             description: "First release".into(),
             translation: Default::default(),
         };
-        storage.insert_release(metadata1).await;
+        storage.insert_release(metadata1).await.unwrap();
 
         // Insert second release
         let metadata2 = ReleaseMetadata {
@@ -1222,7 +1226,7 @@ mod tests {
             description: "Second release".into(),
             translation: Default::default(),
         };
-        storage.insert_release(metadata2).await;
+        storage.insert_release(metadata2).await.unwrap();
 
         // find_latest_release should return the most recent one
         let found = storage.find_latest_release().await;
@@ -1259,7 +1263,8 @@ mod tests {
                 description: "Previous release".into(),
                 translation: Default::default(),
             })
-            .await;
+            .await
+            .unwrap();
 
         storage
             .insert_packages(&[create_test_package(100, 1)])
@@ -1269,6 +1274,70 @@ mod tests {
         assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
         let found = storage.find_latest_release().await;
         assert_eq!(found.unwrap().origin, "Previous");
+    }
+
+    #[tokio::test]
+    async fn should_keep_previous_release_when_release_save_fails() {
+        fn release(
+            origin: &'static str,
+            architectures: Vec<ArchitectureMetadata>,
+        ) -> ReleaseMetadata {
+            ReleaseMetadata {
+                origin: origin.into(),
+                label: origin.into(),
+                suite: "stable".into(),
+                version: "1.0".into(),
+                codename: "test".into(),
+                date: Utc::now(),
+                architectures,
+                components: vec!["main".to_string()],
+                description: "Test release".into(),
+                translation: Default::default(),
+            }
+        }
+
+        let temp_dir = temp_file::empty();
+        let db_path = temp_dir.path().with_extension("db");
+
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .insert_release(release("Previous", vec![]))
+                .await
+                .unwrap();
+            sqlx::query(
+                "CREATE TRIGGER refuse_arch BEFORE INSERT ON architecture_metadata \
+                 BEGIN SELECT RAISE(ABORT, 'disk refused'); END",
+            )
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+
+            let new = release(
+                "New",
+                vec![ArchitectureMetadata {
+                    name: "amd64".to_string(),
+                    plain_md5: "abc123".to_string(),
+                    plain_sha256: "def456".to_string(),
+                    plain_size: 1000,
+                    compressed_md5: "ghi789".to_string(),
+                    compressed_sha256: "jkl012".to_string(),
+                    compressed_size: 500,
+                    packages: vec![],
+                }],
+            );
+            let err = storage.insert_release(new).await.unwrap_err();
+            assert!(format!("{err:#}").contains("disk refused"));
+            assert!(format!("{err:#}").contains("saving release metadata"));
+
+            let found = storage.find_latest_release().await.unwrap();
+            assert_eq!(found.origin, "Previous");
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let found = storage.find_latest_release().await.unwrap();
+        assert_eq!(found.origin, "Previous");
+        assert!(found.architectures.is_empty());
     }
 
     fn create_test_apk_package(asset_id: u64, release_id: u64) -> ApkPackage {
