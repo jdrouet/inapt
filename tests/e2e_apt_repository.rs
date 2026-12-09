@@ -20,6 +20,7 @@ use futures::StreamExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
+use tempfile::TempDir;
 use walkdir::WalkDir;
 
 #[path = "e2e_config/apt.rs"]
@@ -243,7 +244,7 @@ async fn start_inapt_container(
     repository: &str,
     github_extra: &str,
     private_key_path: &Path,
-) -> Result<String> {
+) -> Result<(String, TempDir)> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
@@ -253,7 +254,9 @@ async fn start_inapt_container(
         e2e_config::create_test_config(3000, repository, github_extra, github_token.as_deref());
 
     // Create a temp directory for the config
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = tempfile::Builder::new()
+        .prefix("inapt-e2e-config-")
+        .tempdir()?;
     let config_path = temp_dir.path().join("config.toml");
     std::fs::write(&config_path, config_content)?;
 
@@ -326,10 +329,7 @@ async fn start_inapt_container(
     // Wait for the server to be ready
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    // Keep temp_dir alive by leaking it (it will be cleaned up when the test ends)
-    std::mem::forget(temp_dir);
-
-    Ok(container.id)
+    Ok((container.id, temp_dir))
 }
 
 /// Run apt-get update in a Debian container and verify it works
@@ -559,6 +559,7 @@ async fn test_apt_get_update_against_inapt_repository() {
     let test_name = &format!("apt-update-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
 
     // Cleanup runs on any returned error
     let result = async {
@@ -572,7 +573,7 @@ async fn test_apt_get_update_against_inapt_repository() {
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let container_id = start_inapt_container(
+        let (container_id, dir) = start_inapt_container(
             &docker,
             &net_id,
             test_name,
@@ -581,6 +582,7 @@ async fn test_apt_get_update_against_inapt_repository() {
             &resources.join("private-key.pem"),
         )
         .await?;
+        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -603,6 +605,8 @@ async fn test_apt_get_update_against_inapt_repository() {
 
     // Cleanup
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    // The container bind-mounts this dir, so remove it only after cleanup
+    drop(config_dir);
 
     // Propagate error after cleanup
     result.and(cleanup_result).expect("E2E test failed");
@@ -614,6 +618,7 @@ async fn test_apt_get_update_with_by_hash() {
     let test_name = &format!("by-hash-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
 
     let result = async {
         // Build the inapt image and pull Debian image
@@ -626,7 +631,7 @@ async fn test_apt_get_update_with_by_hash() {
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let private_key = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/private-key.pem");
-        let container_id = start_inapt_container(
+        let (container_id, dir) = start_inapt_container(
             &docker,
             &net_id,
             test_name,
@@ -635,6 +640,7 @@ async fn test_apt_get_update_with_by_hash() {
             &private_key,
         )
         .await?;
+        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -683,6 +689,7 @@ async fn test_apt_get_update_with_by_hash() {
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    drop(config_dir);
 
     result.and(cleanup_result).expect("E2E by-hash test failed");
 }
@@ -1019,6 +1026,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     let test_name = &format!("fresh-failing-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
 
     let result = async {
         build_inapt_image(&docker, test_name).await?;
@@ -1030,7 +1038,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         let (public_key, private_key) = generate_key(keys.path())?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let container_id = start_inapt_container(
+        let (container_id, dir) = start_inapt_container(
             &docker,
             &net_id,
             test_name,
@@ -1039,6 +1047,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             &private_key,
         )
         .await?;
+        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         wait_for_log(&docker, &container_id, "apt synchro failed").await?;
@@ -1059,6 +1068,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    drop(config_dir);
 
     result
         .and(cleanup_result)

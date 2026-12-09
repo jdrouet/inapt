@@ -18,6 +18,7 @@ use bollard::{Docker, body_full};
 use bytes::Bytes;
 use futures::StreamExt;
 use std::time::Duration;
+use tempfile::TempDir;
 use walkdir::WalkDir;
 
 #[path = "e2e_config/apk.rs"]
@@ -227,7 +228,7 @@ async fn start_inapt_container(
     docker: &Docker,
     network_name: &str,
     test_name: &str,
-) -> Result<(String, String)> {
+) -> Result<(String, String, TempDir)> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
@@ -235,7 +236,9 @@ async fn start_inapt_container(
     let github_token = std::env::var("GITHUB_TOKEN").ok();
     let config_content = e2e_config::create_test_config(3000, github_token.as_deref());
 
-    let temp_dir = tempfile::tempdir()?;
+    let temp_dir = tempfile::Builder::new()
+        .prefix("inapt-e2e-config-")
+        .tempdir()?;
     let config_path = temp_dir.path().join("config.toml");
     std::fs::write(&config_path, config_content)?;
 
@@ -309,10 +312,7 @@ async fn start_inapt_container(
 
     tokio::time::sleep(Duration::from_secs(5)).await;
 
-    // Keep temp_dir alive by leaking it (it will be cleaned up when the test ends)
-    std::mem::forget(temp_dir);
-
-    Ok((container.id, rsa_public_key))
+    Ok((container.id, rsa_public_key, temp_dir))
 }
 
 /// Generate an RSA private key in PKCS#1 PEM format for APK index signing,
@@ -576,6 +576,7 @@ async fn should_update_apk_index_from_inapt_repository() {
     let test_name = &format!("apk-update-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
 
     let result = async {
         build_inapt_image(&docker, test_name).await?;
@@ -584,8 +585,9 @@ async fn should_update_apk_index_from_inapt_repository() {
         let net_id = setup_network(&docker, test_name).await?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let (container_id, rsa_public_key) =
+        let (container_id, rsa_public_key, dir) =
             start_inapt_container(&docker, &net_id, test_name).await?;
+        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -605,6 +607,7 @@ async fn should_update_apk_index_from_inapt_repository() {
     .await;
 
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    drop(config_dir);
 
     result.and(cleanup_result).expect("E2E APK test failed");
 }
