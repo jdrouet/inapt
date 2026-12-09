@@ -2,12 +2,12 @@
 name = "inapt"
 version = "0.3.7"
 edition = "2024"
-description = "A minimal Debian/Ubuntu APT repository proxy written in Rust. Exposes a valid APT repo structure over HTTP, sourcing .deb packages from GitHub Releases."
+description = "A minimal APT (Debian/Ubuntu) and APK (Alpine) repository proxy written in Rust. Serves signed repository indexes over HTTP, sourcing .deb and .apk packages from GitHub Releases."
 documentation = "https://docs.rs/inapt"
 repository = "https://github.com/jdrouet/inapt"
 license = "AGPL-3.0"
 authors = ["Jeremie Drouet <jeremie.drouet@gmail.com>"]
-keywords = ["apt", "debian", "ubuntu", "proxy", "github"]
+keywords = ["apt", "apk", "debian", "alpine", "github"]
 categories = ["command-line-utilities", "network-programming", "web-programming::http-server"]
 readme = "readme.md"
 default-run = "inapt"
