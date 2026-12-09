@@ -1578,14 +1578,30 @@ mod tests {
                 .mark_releases_scanned(ReleaseKind::Deb, &[rel(1), rel(2)])
                 .await
                 .unwrap();
-            storage
-                .insert_packages(&[
-                    restart_package(1, 1, "zeta", "z"),
-                    restart_package(2, 1, "alpha", "a-old"),
-                    restart_package(3, 2, "alpha", "a-new"),
-                ])
-                .await
-                .unwrap();
+            // Many extra fields: a reload rebuilds the maps, reordering them unless sorted.
+            let extras: HashMap<String, Vec<String>> = [
+                ("Depends", vec!["libc6 (>= 2.34)"]),
+                ("Pre-Depends", vec!["dpkg (>= 1.15)"]),
+                ("Recommends", vec!["ca-certificates"]),
+                ("Suggests", vec!["zstd"]),
+                ("Conflicts", vec!["old-tool"]),
+                ("Provides", vec!["tool"]),
+                ("Installed-Size", vec!["42"]),
+                ("Homepage", vec!["https://example.com"]),
+                ("Conffiles", vec!["/etc/a.conf 0123", "/etc/b.conf 4567"]),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.into_iter().map(String::from).collect()))
+            .collect();
+            let mut packages = [
+                restart_package(1, 1, "zeta", "z"),
+                restart_package(2, 1, "alpha", "a-old"),
+                restart_package(3, 2, "alpha", "a-new"),
+            ];
+            for package in &mut packages {
+                package.metadata.control.others = extras.clone();
+            }
+            storage.insert_packages(&packages).await.unwrap();
             let svc = restart_service(&storage, vec![]);
             svc.synchronize().await.unwrap();
             assert_packages_match_release(&svc).await;
@@ -1597,6 +1613,8 @@ mod tests {
         assert_eq!(plain.matches("Package: alpha\n").count(), 1);
         assert!(plain.contains("SHA256: a-new"));
         assert!(!plain.contains("a-old"));
+        const SORTED: &str = "Conffiles: /etc/a.conf 0123\n /etc/b.conf 4567\nConflicts: old-tool\nDepends: libc6 (>= 2.34)\nHomepage: https://example.com\nInstalled-Size: 42\nPre-Depends: dpkg (>= 1.15)\nProvides: tool\nRecommends: ca-certificates\nSuggests: zstd\n";
+        assert_eq!(plain.matches(SORTED).count(), 2);
     }
 
     fn apk_service(
