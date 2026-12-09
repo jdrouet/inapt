@@ -26,17 +26,16 @@ A minimal repository proxy written in Rust. It serves an APT repository (Debian/
 
 ## Quick Start
 
-### 1. Generate GPG keys
+### 1. Generate the APT signing key
+
+`inapt-genkey` prints an OpenPGP public key block followed by the matching private key block. inapt reads only the private block, and APT clients need the public block, so split them into two files:
 
 ```bash
-cargo run --bin inapt-genkey > resources/private-key.pem
-```
-
-Extract the public key to share with users:
-
-```bash
-# The public key is printed first in the output
-head -n 20 resources/private-key.pem > public-key.asc
+mkdir -p resources
+cargo run --bin inapt-genkey > inapt-keys.asc
+sed -n '/BEGIN PGP PUBLIC KEY BLOCK/,/END PGP PUBLIC KEY BLOCK/p' inapt-keys.asc > public-key.asc
+sed -n '/BEGIN PGP PRIVATE KEY BLOCK/,/END PGP PRIVATE KEY BLOCK/p' inapt-keys.asc > resources/private-key.pem
+rm inapt-keys.asc
 ```
 
 The APK signing key needs no command. When no file exists at `rsa_signer.private_key_path`, inapt generates a 4096-bit RSA key there at startup. The parent directory must already exist. If you supply your own key, the file must be an RSA private key in PKCS#1 PEM format (`-----BEGIN RSA PRIVATE KEY-----`).
@@ -92,14 +91,14 @@ The proxy listens on `0.0.0.0:3000` by default.
 
 ### 4. Configure APT client
 
-Add the repository and GPG key:
+inapt does not serve the APT public key over HTTP, so you must copy `public-key.asc` from step 1 to each client. On the client, trust the key and add the repository:
 
 ```bash
-# Add the GPG key
-curl -fsSL http://localhost:3000/public-key.asc | sudo gpg --dearmor -o /usr/share/keyrings/inapt.gpg
+# Trust the key. apt reads an ASCII-armored key when the file name ends in .asc
+sudo install -D -m 0644 public-key.asc /etc/apt/keyrings/inapt.asc
 
 # Add the repository
-echo "deb [signed-by=/usr/share/keyrings/inapt.gpg] http://localhost:3000 stable main" | \
+echo "deb [signed-by=/etc/apt/keyrings/inapt.asc] http://localhost:3000 stable main" | \
   sudo tee /etc/apt/sources.list.d/inapt.list
 
 # Update and install
@@ -121,6 +120,8 @@ inapt does not serve the APK public key over HTTP, so you must copy it to each c
 ```bash
 openssl rsa -in resources/rsa-private-key.pem -pubout -out inapt.rsa.pub
 ```
+
+These steps are tested on Alpine 3.21, the version the end-to-end tests use.
 
 On the Alpine client, as root, trust the key and add the repository:
 
@@ -272,36 +273,40 @@ docker-compose up
 
 ### Manual Docker Build
 
+Run these commands from the directory that holds `config.toml` and `resources/` from the Quick Start. The container uses that directory as its working directory, so the relative paths in the config resolve to the same files:
+
 ```bash
 docker build -t inapt .
 docker run -p 3000:3000 \
-  -v ./config.toml:/etc/inapt/config.toml \
-  -v ./inapt.db:/data/inapt.db \
-  -v ./resources/private-key.pem:/etc/inapt/private-key.pem \
+  -v "$PWD:/srv/inapt" \
+  -w /srv/inapt \
   inapt
 ```
+
+inapt writes `inapt.db` and, on first start, `resources/rsa-private-key.pem` into this directory. The container runs as root, so root owns those files.
 
 ## Architecture
 
 inapt follows a hexagonal (ports & adapters) architecture:
 
 ```
-                    ┌─────────────────────────────────────┐
-                    │           Domain Layer              │
-                    │  ┌─────────────────────────────┐   │
-                    │  │   AptRepositoryService      │   │
-                    │  │   - Synchronization         │   │
-                    │  │   - Metadata generation     │   │
-                    │  │   - Package indexing        │   │
-                    │  └─────────────────────────────┘   │
-                    └─────────────────────────────────────┘
-                                    │
-        ┌───────────────┬───────────┼───────────┬───────────────┐
-        ▼               ▼           ▼           ▼               ▼
-┌───────────────┐ ┌───────────┐ ┌────────┐ ┌─────────┐ ┌───────────────┐
-│  HTTP Server  │ │  GitHub   │ │  DEB   │ │   PGP   │ │    SQLite     │
-│    (Axum)     │ │   Client  │ │ Reader │ │ Signer  │ │   Storage     │
-└───────────────┘ └───────────┘ └────────┘ └─────────┘ └───────────────┘
+                    ┌───────────────────────────────────┐
+                    │           Domain Layer            │
+                    │  ┌─────────────────────────────┐  │
+                    │  │   AptRepositoryService      │  │
+                    │  │   ApkRepositoryService      │  │
+                    │  │   - Synchronization         │  │
+                    │  │   - Metadata generation     │  │
+                    │  │   - Package indexing        │  │
+                    │  └─────────────────────────────┘  │
+                    └───────────────────────────────────┘
+                                      │
+        ┌───────────────┬─────────────┼─────────────┬───────────────┐
+        ▼               ▼             ▼             ▼               ▼
+┌───────────────┐ ┌───────────┐ ┌───────────┐ ┌───────────┐ ┌───────────────┐
+│  HTTP Server  │ │  GitHub   │ │ DEB / APK │ │ PGP / RSA │ │    SQLite     │
+│    (Axum)     │ │   Client  │ │  Readers  │ │  Signers  │ │   Storage     │
+└───────────────┘ └───────────┘ └───────────┘ └───────────┘ └───────────────┘
 ```
 
 ## Development
@@ -313,8 +318,8 @@ cargo build
 # Run tests
 cargo test
 
-# Run E2E tests (requires Docker)
-cargo test --test e2e_apt_repository -- --ignored
+# Run E2E tests (requires Docker and network access to GitHub)
+cargo test --features e2e-docker --test e2e_apt_repository --test e2e_apk_repository
 
 # Format & lint
 cargo fmt
