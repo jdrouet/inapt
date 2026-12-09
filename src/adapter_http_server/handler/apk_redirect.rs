@@ -7,6 +7,7 @@ use crate::adapter_http_server::{HealthCheck, ServerState};
 /// Redirects to the GitHub asset URL for a given APK package.
 ///
 /// Returns HTTP 302 (Found) pointing to the upstream download URL.
+/// Returns 404 `package not found` for a missing `.apk` name and `not found` for any other unmatched name.
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
     Path((arch, filename)): Path<(String, String)>,
@@ -24,7 +25,14 @@ where
             tracing::error!(error = ?err, "something went wrong");
             super::ApiError::internal("unable to fetch APK package")
         })?;
-    let item = item.ok_or_else(|| super::ApiError::not_found("package not found"))?;
+    // Only `.apk` names look like a package request; anything else is an unknown path.
+    let item = item.ok_or_else(|| {
+        super::ApiError::not_found(if filename.ends_with(".apk") {
+            "package not found"
+        } else {
+            "not found"
+        })
+    })?;
     let location = HeaderValue::try_from(item.asset.url).map_err(|err| {
         tracing::error!(error = ?err, "invalid asset url");
         super::ApiError::internal("invalid asset url")
@@ -151,7 +159,7 @@ mod tests {
             .once()
             .return_once(|_, _| Box::pin(async { Ok(None) }));
 
-        let result = super::handler(
+        let response = super::handler(
             State(ServerState {
                 apt_repository,
                 apk_repository,
@@ -159,11 +167,73 @@ mod tests {
             }),
             Path(("x86_64".to_string(), "nonexistent.apk".to_string())),
         )
-        .await;
+        .await
+        .unwrap_err()
+        .into_response();
 
-        assert!(result.is_err());
-        let err = result.unwrap_err();
-        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"package not found");
+    }
+
+    #[tokio::test]
+    async fn should_return_generic_not_found_when_filename_is_not_apk() {
+        let apt_repository = MockAptRepositoryService::new();
+        let mut apk_repository = MockApkRepositoryService::new();
+        apk_repository
+            .expect_apk_package()
+            .withf(|arch, filename| arch == "foo" && filename == "bar")
+            .once()
+            .return_once(|_, _| Box::pin(async { Ok(None) }));
+
+        let response = super::handler(
+            State(ServerState {
+                apt_repository,
+                apk_repository,
+                health_checker: MockHealthCheck,
+            }),
+            Path(("foo".to_string(), "bar".to_string())),
+        )
+        .await
+        .unwrap_err()
+        .into_response();
+
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"not found");
+    }
+
+    #[tokio::test]
+    async fn should_redirect_when_asset_name_has_no_apk_suffix() {
+        let mut package = sample_apk_package();
+        package.asset.filename = "busybox".to_string();
+        let mut apk_repository = MockApkRepositoryService::new();
+        apk_repository
+            .expect_apk_package()
+            .withf(|arch, filename| arch == "x86_64" && filename == "busybox")
+            .once()
+            .return_once(|_, _| Box::pin(async { Ok(Some(package)) }));
+
+        let response = super::handler(
+            State(ServerState {
+                apt_repository: MockAptRepositoryService::new(),
+                apk_repository,
+                health_checker: MockHealthCheck,
+            }),
+            Path(("x86_64".to_string(), "busybox".to_string())),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "https://github.com/owner/repo/releases/download/v1/busybox-1.37.0-r14.apk"
+        );
     }
 
     #[tokio::test]
