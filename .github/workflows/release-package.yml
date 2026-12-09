@@ -59,7 +59,7 @@ jobs:
         id: find_deb
         run: |
           deb_file=$(find ./target/debian -name "*.deb" | head -n 1)
-          echo "deb_file=$deb_file" >> $GITHUB_OUTPUT
+          echo "deb_file=$deb_file" >> "$GITHUB_OUTPUT"
 
       - name: upload .deb to release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: prepare platform pair
-        run: echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+        run: echo "PLATFORM_PAIR=${platform//\//-}" >> "$GITHUB_ENV"
         env:
           platform: ${{ matrix.platform }}
 
@@ -167,6 +167,8 @@ jobs:
       - name: create manifest list and push
         working-directory: ${{ runner.temp }}/digests
         run: |
+          # Each substitution must split into separate arguments: tag flags and image refs.
+          # shellcheck disable=SC2046
           docker buildx imagetools create $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
             $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
