@@ -222,9 +222,6 @@ async fn setup_network(docker: &Docker, test_name: &str) -> Result<String> {
         .await
         .context("Failed to create Docker network")?;
 
-    // Wait a moment for the network to be fully ready
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     // Debug: verify network was created
     let network_info = docker.inspect_network(&network_name, None).await?;
     println!(
@@ -326,8 +323,8 @@ async fn start_inapt_container(
             .and_then(|ns| ns.networks.as_ref())
     );
 
-    // Wait for the server to be ready
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // The server logs this once its listener is bound.
+    wait_for_log(docker, &container.id, "starting server").await?;
 
     Ok((container.id, temp_dir))
 }
