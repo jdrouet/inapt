@@ -1,10 +1,27 @@
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use rsa::PrivateKey;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
+use rsa::pkcs8::EncodePublicKey;
 
 mod signer;
+
+/// Removes the given files and returns `err`, noting any removal that failed.
+fn remove_files(paths: &[&Path], err: anyhow::Error) -> anyhow::Error {
+    paths
+        .iter()
+        .fold(err, |err, path| match std::fs::remove_file(path) {
+            Ok(()) => err,
+            Err(remove_err) => err.context(format!(
+                "cleanup of {} also failed: {remove_err}",
+                path.display()
+            )),
+        })
+}
 
 #[derive(serde::Deserialize)]
 pub struct Config {
@@ -19,6 +36,14 @@ fn default_key_name() -> String {
 
 impl Config {
     fn generate_private_key(&self) -> anyhow::Result<()> {
+        let public_key_path = self.private_key_path.with_added_extension("pub");
+        if public_key_path.exists() {
+            anyhow::bail!(
+                "public key file {} already exists; move or delete it to let inapt generate a new key pair",
+                public_key_path.display()
+            );
+        }
+
         let mut rng = getrandom::SysRng;
         let private_key =
             PrivateKey::new(&mut rng, 4096).context("unable to generate RSA private key")?;
@@ -26,6 +51,10 @@ impl Config {
         let pem = private_key
             .to_pkcs1_pem(rsa::pkcs1::LineEnding::LF)
             .context("unable to encode RSA private key as PEM")?;
+        let public_pem = private_key
+            .to_public_key()
+            .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
+            .context("unable to encode RSA public key as PEM")?;
 
         let mut output = std::fs::OpenOptions::new()
             .create(true)
@@ -39,6 +68,38 @@ impl Config {
         output
             .flush()
             .context("unable to flush RSA private key content")?;
+
+        let mut public_file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&public_key_path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                let err = anyhow::Error::new(err).context(format!(
+                    "unable to create RSA public key file {}",
+                    public_key_path.display()
+                ));
+                return Err(remove_files(&[&self.private_key_path], err));
+            }
+        };
+        let written = public_file
+            .write_all(public_pem.as_bytes())
+            .and_then(|()| public_file.flush())
+            .with_context(|| {
+                format!(
+                    "unable to write RSA public key file {}",
+                    public_key_path.display()
+                )
+            });
+        if let Err(err) = written {
+            return Err(remove_files(
+                &[&public_key_path, &self.private_key_path],
+                err,
+            ));
+        }
+
+        tracing::info!(path = %public_key_path.display(), "generated RSA public key");
 
         Ok(())
     }
@@ -69,12 +130,19 @@ pub struct RsaClient {
 
 #[cfg(test)]
 mod tests {
+    use rsa::pkcs1v15::VerifyingKey;
+    use rsa::pkcs8::DecodePublicKey;
+    use rsa::signature::Verifier;
+    use sha2::Sha256;
+
     use super::Config;
+    use crate::domain::prelude::RsaSigner;
 
     #[test]
     fn should_generate_key_and_build_when_file_missing() {
         let dir = tempfile::tempdir().unwrap();
         let key_path = dir.path().join("test-key.pem");
+        let pub_path = dir.path().join("test-key.pem.pub");
 
         let config = Config {
             private_key_path: key_path.clone(),
@@ -82,8 +150,38 @@ mod tests {
         };
 
         let client = config.build().unwrap();
+        assert!(pub_path.exists(), "public key file should exist");
+        let pem = std::fs::read_to_string(&pub_path).unwrap();
+        assert!(pem.starts_with("-----BEGIN PUBLIC KEY-----"));
+        let public_key = rsa::PublicKey::from_public_key_pem(&pem).unwrap();
+        let data = b"hello APKINDEX";
+        let signature_bytes = client.sign(data).unwrap();
+        let signature = rsa::pkcs1v15::Signature::try_from(signature_bytes.as_slice()).unwrap();
+        VerifyingKey::<Sha256>::new(public_key)
+            .verify(data, &signature)
+            .unwrap();
         assert!(key_path.exists());
         assert_eq!(client.key_name, "test.rsa.pub");
+    }
+
+    #[test]
+    fn should_fail_without_touching_public_key_when_public_key_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("test-key.pem");
+        let pub_path = dir.path().join("test-key.pem.pub");
+        std::fs::write(&pub_path, b"sentinel").unwrap();
+
+        let config = Config {
+            private_key_path: key_path.clone(),
+            key_name: "test.rsa.pub".to_string(),
+        };
+
+        let Err(err) = config.build() else {
+            panic!("build should fail when the public key file exists");
+        };
+        assert!(format!("{err:#}").contains("already exists"));
+        assert_eq!(std::fs::read(&pub_path).unwrap(), b"sentinel");
+        assert!(!key_path.exists());
     }
 
     #[test]
@@ -98,13 +196,16 @@ mod tests {
             rsa::pkcs1::EncodeRsaPrivateKey::to_pkcs1_pem(&private_key, rsa::pkcs1::LineEnding::LF)
                 .unwrap();
         std::fs::write(&key_path, pem.as_bytes()).unwrap();
+        let pub_path = dir.path().join("existing-key.pem.pub");
 
         let config = Config {
-            private_key_path: key_path,
+            private_key_path: key_path.clone(),
             key_name: "existing.rsa.pub".to_string(),
         };
 
         let client = config.build().unwrap();
         assert_eq!(client.key_name, "existing.rsa.pub");
+        assert!(!pub_path.exists());
+        assert_eq!(std::fs::read(&key_path).unwrap(), pem.as_bytes());
     }
 }
