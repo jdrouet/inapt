@@ -40,10 +40,9 @@ impl Config {
             HeaderValue::from_static("application/vnd.github+json"),
         );
         if let Some(token) = self.token {
-            headers.insert(
-                "Authorization",
-                HeaderValue::from_str(&format!("Bearer {token}"))?,
-            );
+            let mut value = HeaderValue::from_str(&format!("Bearer {token}"))?;
+            value.set_sensitive(true);
+            headers.insert("Authorization", value);
         }
         headers.insert("User-Agent", HeaderValue::from_static("inapt"));
         headers.insert(
@@ -75,4 +74,25 @@ impl Config {
 pub struct Client {
     base_url: Arc<str>,
     inner: reqwest_middleware::ClientWithMiddleware,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn debug_output_should_not_contain_token() {
+        let client = super::Config {
+            base_url: super::Config::default_base_url(),
+            max_retry: 0,
+            timeout: 5,
+            token: Some("ghp_inapt_debug_leak_canary_266".into()),
+        }
+        .build()
+        .unwrap();
+        let debug = format!("{client:?}");
+        assert!(
+            !debug.contains("ghp_inapt_debug_leak_canary_266"),
+            "{debug}"
+        );
+        assert!(debug.contains("authorization"), "{debug}");
+    }
 }
