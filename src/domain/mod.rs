@@ -6,7 +6,6 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::Context as _;
 use flate2::{Compression, write::GzEncoder};
 
 // md-5 and sha2 are on different digest versions, so each Digest trait must be
@@ -70,7 +69,6 @@ where
             repo.name = asset.repo_name,
             filename = asset.filename,
         ),
-        err(Debug),
     )]
     async fn handle_apk_package(
         &self,
@@ -103,14 +101,13 @@ where
         }
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip(self))]
     async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<()> {
         tracing::info!("streaming apk releases for incremental sync");
         let releases = self
             .package_source
             .stream_apk_releases_with_assets(repo)
-            .await
-            .with_context(|| format!("repository {repo}"))?;
+            .await?;
 
         if releases.is_empty() {
             return Ok(());
@@ -239,7 +236,7 @@ where
     RT: prelude::ReleaseTracker,
     APKS: prelude::ApkPackageStore,
 {
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip(self))]
     async fn synchronize(&self) -> anyhow::Result<()> {
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
@@ -505,7 +502,6 @@ where
             repo.name = asset.repo_name,
             filename = asset.filename,
         ),
-        err(Debug),
     )]
     async fn handle_package(
         &self,
@@ -539,14 +535,24 @@ where
         }
     }
 
-    #[tracing::instrument(skip(self), err(Debug))]
+    async fn rebuild_release(&self) -> anyhow::Result<()> {
+        let all_packages = self.package_store.list_all_packages().await?;
+        let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
+        for package in all_packages {
+            builder.insert(package);
+        }
+        let release = builder.build::<C>()?;
+        self.release_storage.insert_release(release).await;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self))]
     async fn synchronize_repo(&self, repo: &str) -> anyhow::Result<()> {
         tracing::info!("streaming releases for incremental sync");
         let releases = self
             .package_source
             .stream_releases_with_assets(repo)
-            .await
-            .with_context(|| format!("repository {repo}"))?;
+            .await?;
 
         if releases.is_empty() {
             return Ok(());
@@ -638,13 +644,13 @@ where
     RT: prelude::ReleaseTracker,
     PKS: prelude::PackageStore,
 {
-    #[tracing::instrument(skip(self), err(Debug))]
+    #[tracing::instrument(skip(self))]
     async fn synchronize(&self) -> anyhow::Result<()> {
         // Sync all repos incrementally
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
             if let Err(err) = self.synchronize_repo(repo.as_str()).await {
-                // Not every error carries the repository in its context chain.
+                // The repository is prefixed only here, not by the failing call.
                 errors.push(format!("{repo}: {err:#}"));
             }
         }
@@ -653,14 +659,10 @@ where
         // that is a fresh install, so publish the empty one.
         let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
         if !all_failed || self.release_storage.find_latest_release().await.is_none() {
-            // Rebuild release metadata from all stored packages
-            let all_packages = self.package_store.list_all_packages().await?;
-            let mut builder = ReleaseMetadataBuilder::new(self.config.clone());
-            for package in all_packages {
-                builder.insert(package);
+            // A rebuild failure is reported alongside the per-repo errors.
+            if let Err(err) = self.rebuild_release().await {
+                errors.push(format!("release rebuild: {err:#}"));
             }
-            let release = builder.build::<C>()?;
-            self.release_storage.insert_release(release).await;
         }
 
         if errors.is_empty() {
@@ -1434,7 +1436,48 @@ SHA256:
         let result = AptRepositoryWriter::synchronize(&service).await;
         assert_eq!(
             result.unwrap_err().to_string(),
-            "synchronization failed: owner/bad: repository owner/bad: rate limited"
+            "synchronization failed: owner/bad: rate limited"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_report_repository_and_rebuild_failures_together() {
+        let config = Arc::new(
+            toml::from_str::<Config>(r#"repositories = ["owner/good", "owner/bad"]"#).unwrap(),
+        );
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_releases_with_assets()
+            .returning(|repo| {
+                let result = if repo == "owner/bad" {
+                    Err(anyhow::anyhow!("rate limited"))
+                } else {
+                    Ok(vec![])
+                };
+                Box::pin(async move { result })
+            });
+        let mut mock_package_store = MockPackageStore::new();
+        mock_package_store
+            .expect_list_all_packages()
+            .returning(|| Box::pin(async { Err(anyhow::anyhow!("db down")) }));
+
+        let service = AptRepositoryService {
+            config,
+            clock: PhantomData::<UniqueClock>,
+            package_source: mock_package_source,
+            release_storage: MockReleaseStore::new(),
+            deb_extractor: MockDebMetadataExtractor::new(),
+            pgp_cipher: MockPGPCipher::new(),
+            release_tracker: MockReleaseTracker::new(),
+            package_store: mock_package_store,
+        };
+        let err = AptRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "synchronization failed: owner/bad: rate limited; release rebuild: db down"
         );
     }
 
@@ -2889,7 +2932,7 @@ SHA256:
         let result = ApkRepositoryWriter::synchronize(&service).await;
         assert_eq!(
             result.unwrap_err().to_string(),
-            "apk synchronization failed: owner/bad: repository owner/bad: network failure"
+            "apk synchronization failed: owner/bad: network failure"
         );
     }
 
