@@ -15,7 +15,12 @@ port = 3000
 private_key_path = "/etc/inapt/private-key.pem"
 # passphrase = "..."
 
-[storage]
+# Both keys are generated on first start when missing.
+[rsa_signer]
+private_key_path = "/etc/inapt/rsa-private-key.pem"
+# key_name = "inapt.rsa.pub"
+
+[sqlite]
 path = "/var/lib/inapt/inapt.db"
 
 [worker]

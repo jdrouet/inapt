@@ -88,3 +88,13 @@ impl Application {
         self.worker.shutdown().await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn should_parse_when_loading_the_packaged_example() {
+        Config::from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/package/config.toml")).unwrap();
+    }
+}
