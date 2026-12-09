@@ -20,7 +20,23 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  check-dispatch:
+    runs-on: ubuntu-latest
+    steps:
+      # A dispatch must run from the release tag, so every artifact holds that tag's code.
+      # The job itself always runs: a skipped job would skip the jobs that need it.
+      - name: check dispatch ref matches version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/tags/$VERSION" ]]; then
+            echo "::error::The version input must name the tag this workflow runs from (e.g. v0.1.0)"
+            exit 1
+          fi
+
   build-deb:
+    needs: check-dispatch
     strategy:
       matrix:
         include:
@@ -54,6 +70,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-docker:
+    needs: check-dispatch
     strategy:
       fail-fast: false
       matrix:
@@ -133,17 +150,6 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      # A dispatch must run from the release tag, so the image holds that tag's code.
-      - name: check dispatch ref matches version
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          VERSION: ${{ github.event.inputs.version }}
-        run: |
-          if [[ "$GITHUB_REF" != "refs/tags/$VERSION" ]]; then
-            echo "::error::The version input must name the tag this workflow runs from (e.g. v0.1.0)"
-            exit 1
-          fi
 
       - name: extract metadata for Docker
         id: meta
