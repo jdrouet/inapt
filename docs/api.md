@@ -113,7 +113,7 @@ Only English (`en`) has content: package descriptions for all architectures, one
 | `Translation-{lang}` | `text/plain` (no charset) | Descriptions for `en`; empty for any other language. |
 | `Translation-{lang}.gz` | `application/gzip` | Gzip of the descriptions for `en`; a fixed empty gzip stream for any other language, and for `en` when there are no descriptions. |
 | `Translation-{lang}.bz2` | `application/x-bzip2` | A fixed empty bzip2 stream for every language, including `en`. |
-| `Translation-{lang}.xz` | `application/x-xz` | A fixed 21-byte payload for every language, including `en`. It starts with the xz magic number but is not a valid xz stream (`xz -t` reports corrupt data), so a client that decompresses it gets an error despite the `200 OK`. |
+| `Translation-{lang}.xz` | `application/x-xz` | A fixed empty xz stream for every language, including `en`. |
 
 - `404 Not Found`, body `Invalid translation filename`: `filename` does not start with `Translation-`.
 - `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
