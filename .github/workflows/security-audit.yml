@@ -41,15 +41,16 @@ jobs:
       - name: install cargo-audit
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit
+          tool: cargo-audit@0.23.0
 
       - name: run cargo audit
         # Advisories are reported, never enforced, on PRs. cargo audit exits 1
         # both for findings and for setup errors, so fail only without a report.
+        # Only the first JSON value is read: cargo audit may print text after it.
         run: |
           cargo audit --json --file Cargo.lock > audit.json || true
-          jq -e .vulnerabilities audit.json > /dev/null
-          jq -r '(.vulnerabilities.list[], .warnings[][]) | "\(.advisory.id // .kind) \(.package.name) \(.package.version): \(.advisory.title // .kind)"' audit.json > findings.txt
-          sed 's/^/::warning title=cargo audit::/' findings.txt
-          echo "### cargo audit: $(wc -l < findings.txt) finding(s)" >> "$GITHUB_STEP_SUMMARY"
-          sed 's/^/- /' findings.txt >> "$GITHUB_STEP_SUMMARY"
+          jq -en 'input | select(.vulnerabilities)' audit.json > report.json
+          jq -c '[(.vulnerabilities.list[], .warnings[][]) | "\(.advisory.id // .kind) \(.package.name) \(.package.version): \(.advisory.title // .kind)"]' report.json > findings.json
+          jq -r '.[] | "::warning title=cargo audit::" + (gsub("%"; "%25") | gsub("\r"; "%0D") | gsub("\n"; "%0A"))' findings.json
+          echo "### cargo audit: $(jq length findings.json) finding(s)" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "- " + gsub("[\r\n]+"; " ")' findings.json >> "$GITHUB_STEP_SUMMARY"
