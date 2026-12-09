@@ -31,6 +31,7 @@ use e2e_common::{
 };
 
 const DEBIAN_IMAGE: &str = "debian:bookworm";
+const DEBIAN_TRIXIE_IMAGE: &str = "debian:trixie";
 
 /// Start the inapt container
 async fn start_inapt_container(
@@ -140,6 +141,7 @@ async fn run_apt_client_test(
     test_name: &str,
     extra_checks: &str,
     public_key_path: &Path,
+    image: &str,
 ) -> Result<()> {
     let container_name = format!("inapt-e2e-client-{}", test_name);
 
@@ -196,7 +198,7 @@ echo "=== APT client test completed ==="
     );
 
     let config = ContainerCreateBody {
-        image: Some(DEBIAN_IMAGE.to_string()),
+        image: Some(image.to_string()),
         hostname: Some("apt-client".to_string()),
         cmd: Some(vec![
             "bash".to_string(),
@@ -343,6 +345,7 @@ async fn test_apt_get_update_against_inapt_repository() {
             test_name,
             "",
             &resources.join("public-key.pem"),
+            DEBIAN_IMAGE,
         )
         .await?;
 
@@ -757,6 +760,20 @@ echo "AC2 checks passed"
     )
 }
 
+/// Verifies the detached signature with sqv under apt's policy; trixie ships no gpgv.
+fn sqv_release_checks(inapt_hostname: &str) -> String {
+    format!(
+        r#"B=http://{}:3000/dists/stable
+H=/usr/lib/apt/apt-helper
+$H download-file $B/Release /tmp/Release
+$H download-file $B/Release.gpg /tmp/Release.gpg
+SEQUOIA_CRYPTO_POLICY=/usr/share/apt/default-sequoia.config sqv --keyring /etc/apt/keyrings/inapt.asc /tmp/Release.gpg /tmp/Release
+echo "sqv checks passed"
+"#,
+        inapt_hostname
+    )
+}
+
 #[tokio::test]
 async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
@@ -798,6 +815,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             test_name,
             &checks,
             &public_key,
+            DEBIAN_IMAGE,
         )
         .await?;
 
@@ -836,10 +854,9 @@ async fn read_container_file(docker: &Docker, container_id: &str, path: &str) ->
     Ok(content)
 }
 
-#[tokio::test]
-async fn test_apt_get_update_with_server_generated_key() {
+async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str) -> String) {
     let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
-    let test_name = &format!("generated-key-{}", std::process::id());
+    let test_name = &format!("{name}-{}", std::process::id());
 
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
@@ -847,7 +864,7 @@ async fn test_apt_get_update_with_server_generated_key() {
 
     let result = AssertUnwindSafe(async {
         build_inapt_image(&docker, test_name).await?;
-        pull_image(&docker, DEBIAN_IMAGE).await?;
+        pull_image(&docker, image).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
 
@@ -877,7 +894,7 @@ async fn test_apt_get_update_with_server_generated_key() {
         let public_key_path = keys.path().join("server.asc");
         std::fs::write(&public_key_path, public_key)?;
 
-        let checks = empty_release_checks(&server_hostname);
+        let checks = checks(&server_hostname);
         run_apt_client_test(
             &docker,
             &net_id,
@@ -885,6 +902,7 @@ async fn test_apt_get_update_with_server_generated_key() {
             test_name,
             &checks,
             &public_key_path,
+            image,
         )
         .await?;
 
@@ -901,4 +919,19 @@ async fn test_apt_get_update_with_server_generated_key() {
     result
         .and(cleanup_result)
         .expect("E2E generated-key test failed");
+}
+
+#[tokio::test]
+async fn test_apt_get_update_with_server_generated_key() {
+    run_server_generated_key_test(DEBIAN_IMAGE, "generated-key", empty_release_checks).await;
+}
+
+#[tokio::test]
+async fn test_apt_get_update_with_server_generated_key_on_trixie() {
+    run_server_generated_key_test(
+        DEBIAN_TRIXIE_IMAGE,
+        "generated-key-trixie",
+        sqv_release_checks,
+    )
+    .await;
 }
