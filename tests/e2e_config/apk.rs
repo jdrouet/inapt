@@ -1,5 +1,10 @@
 /// Create a test configuration for inapt
-pub fn create_test_config(inapt_port: u16) -> String {
+pub fn create_test_config(inapt_port: u16, github_token: Option<&str>) -> String {
+    // The token goes through the TOML serializer so any character stays valid.
+    let token = github_token
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("token = {}", toml::Value::String(t.to_owned())))
+        .unwrap_or_default();
     format!(
         r#"[core]
 # Small upstream project publishing unsigned nfpm-built .apk assets.
@@ -7,6 +12,7 @@ repositories = ["goreleaser/example"]
 
 [github]
 base_url = "https://api.github.com"
+{}
 
 [http_server]
 address = "0.0.0.0"
@@ -24,6 +30,6 @@ path = "/tmp/inapt.db"
 [worker]
 interval = 3600
 "#,
-        inapt_port
+        token, inapt_port
     )
 }

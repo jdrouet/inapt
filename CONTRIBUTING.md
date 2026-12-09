@@ -40,6 +40,24 @@ cargo test --workspace
 cargo audit      # Security audit
 ```
 
+### Running E2E Tests
+
+The E2E tests need Docker and network access to GitHub:
+
+```bash
+cargo test --locked --features e2e-docker --test e2e_apk_repository --test e2e_apt_repository
+```
+
+Without a token, inapt calls the GitHub API anonymously, which allows 60 requests per hour per IP address. When the quota runs out, the sync fails and the APK test reports `example (no such package)`.
+
+Set `GITHUB_TOKEN` to authenticate:
+
+```bash
+GITHUB_TOKEN="$(gh auth token)" cargo test --locked --features e2e-docker --test e2e_apk_repository --test e2e_apt_repository
+```
+
+A token with no extra scopes is enough, because the tests only read public repositories. The tests write the token only into the generated inapt config, never into the image or the logs. An unset or empty `GITHUB_TOKEN` keeps the anonymous behaviour.
+
 ## Contribution Opportunities
 
 Below are areas where contributions would be valuable.
