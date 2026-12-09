@@ -148,6 +148,10 @@ mod tests {
     use crate::tracing::testing::capture_logs;
 
     async fn client_for(app: Router) -> crate::adapter_github::Client {
+        client_with_retries(app, 0).await
+    }
+
+    async fn client_with_retries(app: Router, max_retry: u32) -> crate::adapter_github::Client {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
@@ -155,7 +159,7 @@ mod tests {
         )));
         crate::adapter_github::Config {
             base_url: format!("http://{addr}").into(),
-            max_retry: 0,
+            max_retry,
             timeout: 5,
             token: None,
         }
@@ -186,6 +190,45 @@ mod tests {
 
     async fn no_release() -> (StatusCode, &'static str) {
         (StatusCode::OK, "[]")
+    }
+
+    #[tokio::test]
+    async fn should_log_retries_inside_the_request_span() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().fallback(move || {
+            let counter = counter.clone();
+            async move {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "boom")
+                } else {
+                    (StatusCode::OK, "[]")
+                }
+            }
+        });
+        let client = client_with_retries(app, 1).await;
+        let logs = capture_logs();
+        let releases = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.stream_releases_with_assets("o/r"),
+        )
+        .await
+        .expect("request timed out")
+        .unwrap();
+        assert!(releases.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "the client did not retry");
+        let text = logs.text();
+        let line = text
+            .lines()
+            .find(|l| l.contains("Retry attempt #0"))
+            .unwrap_or_else(|| panic!("no retry event logged:\n{text}"));
+        assert!(
+            line.contains("http.client.request{"),
+            "retry event outside the request span: {line}"
+        );
     }
 
     #[tokio::test]
