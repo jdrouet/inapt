@@ -43,12 +43,15 @@ impl Config {
 
     /// Loads the config and returns the dotted paths of unknown fields, in file order.
     pub fn load(path: impl Into<std::path::PathBuf>) -> anyhow::Result<(Self, Vec<String>)> {
-        let bytes = std::fs::read(path.into()).context("unable to read file")?;
-        let content = String::from_utf8(bytes).context("config file is not valid UTF-8")?;
+        let path = path.into();
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("unable to read file {}", path.display()))?;
+        let content = String::from_utf8(bytes)
+            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
         let mut unknown = Vec::new();
-        let config = serde_ignored::deserialize(toml::Deserializer::parse(&content)?, |path| {
-            unknown.push(path.to_string());
-        })?;
+        let config = toml::Deserializer::parse(&content)
+            .and_then(|de| serde_ignored::deserialize(de, |field| unknown.push(field.to_string())))
+            .with_context(|| format!("invalid config file {}", path.display()))?;
         Ok((config, unknown))
     }
 
@@ -210,16 +213,25 @@ path = "/tmp/inapt.db"
         let err = Config::load(file.path())
             .err()
             .expect("invalid UTF-8 was accepted");
-        assert_eq!(err.to_string(), "config file is not valid UTF-8", "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            format!("config file {} is not valid UTF-8", file.path().display()),
+            "{err:#}"
+        );
     }
 
     #[test]
     fn should_report_a_read_error_when_the_file_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let err = Config::load(dir.path().join("missing.toml"))
+        let path = dir.path().join("missing.toml");
+        let err = Config::load(&path)
             .err()
             .expect("missing file was accepted");
-        assert_eq!(err.to_string(), "unable to read file", "{err:#}");
+        assert_eq!(
+            err.to_string(),
+            format!("unable to read file {}", path.display()),
+            "{err:#}"
+        );
         assert!(
             matches!(
                 err.root_cause()
@@ -237,8 +249,39 @@ path = "/tmp/inapt.db"
         let err = Config::load(file.path())
             .err()
             .expect("zero interval was accepted");
+        assert_eq!(
+            err.to_string(),
+            format!("invalid config file {}", file.path().display()),
+            "{err:#}"
+        );
         assert!(
             format!("{err:#}").contains("worker.interval must be greater than 0"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn should_name_the_path_when_the_file_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Config::load(dir.path())
+            .err()
+            .expect("a directory was accepted");
+        assert_eq!(
+            err.to_string(),
+            format!("unable to read file {}", dir.path().display()),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn should_name_the_path_when_the_config_is_invalid_toml() {
+        let file = temp_config("[core\n");
+        let err = Config::load(file.path())
+            .err()
+            .expect("invalid TOML was accepted");
+        assert_eq!(
+            err.to_string(),
+            format!("invalid config file {}", file.path().display()),
             "{err:#}"
         );
     }
