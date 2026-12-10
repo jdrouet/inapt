@@ -493,7 +493,7 @@ check_by_hash() {{
     echo "Found $name hash: $hash"
     url="http://{}:3000/dists/stable/${{path%/*}}/by-hash/SHA256/$hash"
     if ! curl -sSf --max-time 30 -o /tmp/by-hash-body "$url"; then
-        echo "FAILURE: fetching $url failed"
+        echo "FAILURE: fetching $name from $url failed"
         exit 1
     fi
     actual=$(sha256sum /tmp/by-hash-body | awk '{{print $1}}')
