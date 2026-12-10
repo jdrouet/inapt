@@ -1,7 +1,9 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use rsa::PrivateKey;
+use rsa::pkcs1::der::zeroize::Zeroizing;
 use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
 use rsa::pkcs8::EncodePublicKey;
 
@@ -109,11 +111,19 @@ impl Config {
             self.generate_private_key(sync_parent_dir)?;
         }
 
-        let pem = std::fs::read_to_string(&self.private_key_path)
+        // Exact-size buffer: no reallocation or probe copy is left un-wiped.
+        let pem = std::fs::File::open(&self.private_key_path)
+            .and_then(|mut file| {
+                let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+                let mut pem = Zeroizing::new(vec![0u8; len]);
+                file.read_exact(&mut pem)?;
+                Ok(pem)
+            })
             .context("unable to read RSA private key file")?;
 
+        let pem = std::str::from_utf8(&pem).context("RSA private key file is not valid UTF-8")?;
         let private_key =
-            PrivateKey::from_pkcs1_pem(&pem).context("unable to parse RSA private key from PEM")?;
+            PrivateKey::from_pkcs1_pem(pem).context("unable to parse RSA private key from PEM")?;
 
         Ok(RsaClient {
             private_key,
