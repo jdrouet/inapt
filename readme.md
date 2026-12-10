@@ -14,7 +14,7 @@ A minimal repository proxy written in Rust. It serves an APT repository (Debian/
 
 - **GitHub Integration**:
   - Builds the APT Packages and Release files and the APK APKINDEX from GitHub Release assets
-  - Redirects package downloads to GitHub (leverages GitHub CDN)
+  - Redirects package downloads to GitHub with 302 Found (leverages GitHub CDN)
   - Supports multiple repositories
   - Optional authentication for private repositories and higher rate limits
 
