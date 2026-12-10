@@ -291,28 +291,21 @@ where
     }
 }
 
+/// Core settings shared by the APT and APK services. Every field except
+/// `repositories` fills the APT `Release` header; inapt sets Date,
+/// Architectures and Components itself when it builds the release.
 #[derive(Debug, serde::Deserialize)]
 pub struct Config {
-    // Origin: Debian
     #[serde(default = "Config::default_origin")]
     pub origin: Cow<'static, str>,
-    // Label: Debian
     #[serde(default = "Config::default_label")]
     pub label: Cow<'static, str>,
-    // Suite: stable
     #[serde(default = "Config::default_suite")]
     pub suite: Cow<'static, str>,
-    // Version: 12.5
     #[serde(default = "Config::default_version")]
     pub version: Cow<'static, str>,
-    // Codename: bookworm
     #[serde(default = "Config::default_codename")]
     pub codename: Cow<'static, str>,
-    // Date: Tue, 04 Jun 2024 12:34:56 UTC
-    // pub date: String,
-    // Architectures: amd64 arm64
-    // Components: main contrib non-free
-    // Description: Debian 12.5 Release
     #[serde(default = "Config::default_description")]
     pub description: Cow<'static, str>,
     #[serde(default)]
