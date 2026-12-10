@@ -209,72 +209,88 @@ pub async fn setup_network(docker: &Docker, test_name: &str) -> Result<String> {
     Ok(network_name)
 }
 
-/// Ends an e2e test. A cleanup error is printed before a body panic resumes, so the panic does not hide it.
+/// Ends an e2e test. A cleanup error is printed before a body panic or error is reported, so the body failure does not hide it.
 #[track_caller]
 pub fn finish_test(result: std::thread::Result<Result<()>>, cleanup_result: Result<()>, msg: &str) {
-    let result = result.unwrap_or_else(|panic| {
-        if let Err(err) = &cleanup_result {
-            eprintln!("cleanup also failed: {err:?}");
-        }
-        std::panic::resume_unwind(panic)
-    });
-    result.and(cleanup_result).expect(msg);
+    if !matches!(result, Ok(Ok(())))
+        && let Err(err) = &cleanup_result
+    {
+        eprintln!("cleanup also failed: {err:?}");
+    }
+    result
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .and(cleanup_result)
+        .expect(msg);
 }
 
-/// Cleanup test resources
+/// Records a failed removal. 404 counts as success: the resource is already gone.
+fn record_removal<T>(
+    failures: &mut Vec<String>,
+    what: String,
+    res: Result<T, bollard::errors::Error>,
+) {
+    match res {
+        Ok(_)
+        | Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {}
+        Err(err) => failures.push(format!("{what}: {err}")),
+    }
+}
+
+/// Cleanup test resources. Tries every removal and reports all failures together.
 pub async fn cleanup(
     docker: &Docker,
     inapt_container_id: Option<&str>,
     test_name: &str,
 ) -> Result<()> {
-    if let Some(container_id) = inapt_container_id {
-        let _ = docker
+    let mut failures = Vec::new();
+
+    let names = inapt_container_id.map(str::to_owned).into_iter().chain([
+        format!("inapt-e2e-server-{test_name}"),
+        format!("inapt-e2e-client-{test_name}"),
+    ]);
+    for name in names {
+        let res = docker
             .remove_container(
-                container_id,
+                &name,
                 Some(RemoveContainerOptions {
                     force: true,
                     ..Default::default()
                 }),
             )
             .await;
+        record_removal(&mut failures, format!("container {name}"), res);
     }
 
-    let server_name = format!("inapt-e2e-server-{}", test_name);
-    let _ = docker
-        .remove_container(
-            &server_name,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
-        .await;
+    let network = format!("inapt-e2e-{test_name}");
+    let res = docker.remove_network(&network).await;
+    record_removal(&mut failures, format!("network {network}"), res);
 
-    let client_name = format!("inapt-e2e-client-{}", test_name);
-    let _ = docker
-        .remove_container(
-            &client_name,
-            Some(RemoveContainerOptions {
-                force: true,
-                ..Default::default()
-            }),
-        )
+    let image = inapt_image(test_name);
+    let res = docker
+        .remove_image(&image, None::<RemoveImageOptions>, None)
         .await;
+    record_removal(&mut failures, format!("image {image}"), res);
 
-    let _ = docker
-        .remove_network(&format!("inapt-e2e-{}", test_name))
-        .await;
-
-    match docker
-        .remove_image(&inapt_image(test_name), None::<RemoveImageOptions>, None)
-        .await
-    {
-        Ok(_)
-        | Err(bollard::errors::Error::DockerResponseServerError {
-            status_code: 404, ..
-        }) => Ok(()),
-        Err(err) => Err(err).context("Failed to remove inapt image"),
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        bail!("failed to remove:\n  {}", failures.join("\n  "))
     }
+}
+
+#[test]
+fn record_removal_ignores_only_404() {
+    let server_err = |status_code| bollard::errors::Error::DockerResponseServerError {
+        status_code,
+        message: "m".into(),
+    };
+    let mut failures = Vec::new();
+    record_removal(&mut failures, "a".into(), Ok::<(), _>(()));
+    record_removal(&mut failures, "b".into(), Err::<(), _>(server_err(404)));
+    record_removal(&mut failures, "c".into(), Err::<(), _>(server_err(409)));
+    assert_eq!(failures, ["c: Docker responded with status code 409: m"]);
 }
 
 /// Bounds only the client run, which normally takes seconds; leaves wide margin for a loaded host.
