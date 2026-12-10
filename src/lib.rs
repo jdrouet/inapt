@@ -73,7 +73,7 @@ impl Config {
             package_store: storage.clone(),
         };
         let apk_repository_service = domain::ApkRepositoryService {
-            config,
+            config: config.clone(),
             package_source: github.clone(),
             apk_extractor: ApkReader,
             rsa_signer: self.rsa_signer.build()?,
@@ -88,6 +88,7 @@ impl Config {
                 .with_apt_repository(apt_repository_service.clone())
                 .with_apk_repository(apk_repository_service.clone())
                 .with_health_checker(storage)
+                .with_apt_suite(config.suite.as_ref(), config.codename.as_ref())
                 .build()?,
             worker: self
                 .worker

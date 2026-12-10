@@ -376,11 +376,13 @@ mod tests {
     }
 
     async fn serve(storage: &SqliteStorage) -> std::net::SocketAddr {
-        let app = crate::adapter_http_server::handler::build().with_state(ServerState {
-            apt_repository: service(storage),
-            apk_repository: mock_apk(),
-            health_checker: storage.clone(),
-        });
+        let app = crate::adapter_http_server::handler::build("stable", "cucumber").with_state(
+            ServerState {
+                apt_repository: service(storage),
+                apk_repository: mock_apk(),
+                health_checker: storage.clone(),
+            },
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(std::future::IntoFuture::into_future(axum::serve(

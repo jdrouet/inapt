@@ -21,7 +21,7 @@ where
     }
 }
 
-// The `/dists/stable/InRelease` endpoint serves a **signed version of the Release file**. It is a single file that contains both the Release
+// The `/dists/{suite}/InRelease` endpoint serves a **signed version of the Release file**. It is a single file that contains both the Release
 // metadata and a GPG signature, allowing APT clients to verify the authenticity and integrity of the repository metadata in one request.
 //
 // ## Purpose
