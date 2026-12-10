@@ -245,7 +245,7 @@ Use conventional commits:
 - `test:` Test additions or fixes
 - `build:` Build system or dependency changes
 - `ci:` CI configuration and workflow changes
-- `chore:` Maintenance tasks
+- `chore:` Other changes that do not modify source or test files
 - `revert:` Reverts of a previous commit
 
 ### Pull Request Title
