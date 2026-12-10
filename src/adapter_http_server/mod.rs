@@ -19,9 +19,18 @@ const DEFAULT_PORT: u16 = 3000;
 #[derive(serde::Deserialize)]
 pub struct Config {
     #[serde(default = "Config::default_address")]
-    address: std::net::IpAddr,
+    pub(crate) address: std::net::IpAddr,
     #[serde(default = "Config::default_port")]
-    port: u16,
+    pub(crate) port: u16,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            address: Self::default_address(),
+            port: Self::default_port(),
+        }
+    }
 }
 
 impl Config {

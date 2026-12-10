@@ -8,7 +8,7 @@ pub struct Config {
         default = "Config::default_interval",
         deserialize_with = "positive_interval"
     )]
-    interval: u64,
+    pub(crate) interval: u64,
 }
 
 fn positive_interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
@@ -19,6 +19,14 @@ fn positive_interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Resul
         ));
     }
     Ok(interval)
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            interval: Self::default_interval(),
+        }
+    }
 }
 
 impl Config {

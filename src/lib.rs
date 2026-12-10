@@ -18,13 +18,16 @@ pub mod tracing;
 
 #[derive(serde::Deserialize)]
 pub struct Config {
-    #[serde(rename = "core")]
+    #[serde(rename = "core", default)]
     config: domain::Config,
+    #[serde(default)]
     github: adapter_github::Config,
+    #[serde(default)]
     http_server: adapter_http_server::Config,
     pgp_cipher: adapter_pgp::Config,
     rsa_signer: adapter_rsa::Config,
     sqlite: adapter_sqlite::Config,
+    #[serde(default)]
     worker: adapter_worker::Config,
 }
 
@@ -127,6 +130,15 @@ private_key_path = "/tmp/rsa.pem"
 path = "/tmp/inapt.db"
 [worker]
 interval = 60
+"#;
+
+    const MINIMAL: &str = r#"
+[pgp_cipher]
+private_key_path = "/tmp/pgp.pem"
+[rsa_signer]
+private_key_path = "/tmp/rsa.pem"
+[sqlite]
+path = "/tmp/inapt.db"
 "#;
 
     fn temp_config(content: impl AsRef<[u8]>) -> tempfile::NamedTempFile {
@@ -252,5 +264,51 @@ interval = 60
         let file = temp_config(VALID);
         let lines = warnings(file.path());
         assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn should_use_section_defaults_when_optional_sections_are_omitted() {
+        let file = temp_config(MINIMAL);
+        let (config, unknown) = Config::load(file.path())
+            .unwrap_or_else(|err| panic!("minimal config rejected: {err:#}"));
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(config.config.origin, "GitHub releases");
+        assert_eq!(config.config.label, "Debian");
+        assert_eq!(config.config.suite, "stable");
+        assert_eq!(config.config.version, "0.1.0");
+        assert_eq!(config.config.codename, "cucumber");
+        assert_eq!(config.config.description, "GitHub releases proxy");
+        assert!(config.config.repositories.is_empty());
+        assert_eq!(config.github.base_url, "https://api.github.com");
+        assert_eq!(config.github.max_retry, 5);
+        assert_eq!(config.github.timeout, 60);
+        assert_eq!(
+            config.http_server.address,
+            std::net::IpAddr::from(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(config.http_server.port, 3000);
+        assert_eq!(config.worker.interval, 43200);
+    }
+
+    #[test]
+    fn should_name_the_section_when_a_required_section_is_omitted() {
+        for (section, header) in [
+            (
+                "pgp_cipher",
+                "[pgp_cipher]\nprivate_key_path = \"/tmp/pgp.pem\"\n",
+            ),
+            (
+                "rsa_signer",
+                "[rsa_signer]\nprivate_key_path = \"/tmp/rsa.pem\"\n",
+            ),
+            ("sqlite", "[sqlite]\npath = \"/tmp/inapt.db\"\n"),
+        ] {
+            let file = temp_config(MINIMAL.replace(header, ""));
+            let err = Config::load(file.path())
+                .err()
+                .expect("config without a required section was accepted");
+            let needle = format!("missing field `{section}`");
+            assert!(format!("{err:#}").contains(&needle), "{section}: {err:#}");
+        }
     }
 }
