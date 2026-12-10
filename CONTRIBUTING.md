@@ -42,7 +42,7 @@ cargo audit      # Security audit
 
 ### Running E2E Tests
 
-The E2E tests need Docker and network access to GitHub:
+The E2E tests need Docker and network access to GitHub. CI runs them on every pull request as the `e2e` check, authenticated with the workflow's own `GITHUB_TOKEN`. To run them locally:
 
 ```bash
 cargo test --locked --features e2e-docker --test e2e_apk_repository --test e2e_apt_repository
@@ -64,22 +64,7 @@ Below are areas where contributions would be valuable.
 
 ### Testing Improvements
 
-#### 1. Enable E2E Tests in CI
-**Effort: Low | Impact: Medium**
-
-Currently E2E tests are feature-gated and not run in default CI.
-
-**Requirements:**
-- Enable Docker in CI environment
-- Run E2E tests on every PR
-- Add timeout handling for flaky tests
-
-**Files to modify:**
-- `.github/workflows/` - Update CI configuration
-
----
-
-#### 2. Integration Tests
+#### 1. Integration Tests
 **Effort: Medium | Impact: Medium**
 
 Add mid-level integration tests between unit and E2E tests.
@@ -92,7 +77,7 @@ Add mid-level integration tests between unit and E2E tests.
 
 ---
 
-#### 3. Error Scenario E2E Tests
+#### 2. Error Scenario E2E Tests
 **Effort: Medium | Impact: Low**
 
 Expand E2E test coverage for failure modes.
