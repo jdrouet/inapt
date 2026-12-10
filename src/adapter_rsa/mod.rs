@@ -33,10 +33,10 @@ fn write_key_file<W: Write>(
     let written = output
         .write_all(content)
         .and_then(|()| output.flush())
+        // Dropping a File ignores close errors; sync_all surfaces write-back errors before the drop.
         .and_then(|()| sync(&output))
         .with_context(|| format!("unable to write {what} file {}", path.display()));
     drop(output);
-    // Dropping a File ignores close errors; sync_all reports them and puts the key on disk before success.
     // A partial key would block the next start.
     written.map_err(|err| remove_files(&[path], err))
 }
