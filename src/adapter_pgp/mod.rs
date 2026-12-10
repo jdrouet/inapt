@@ -44,6 +44,22 @@ fn write_key_file<W: Write>(
     written.map_err(|err| remove_files(&[path], err))
 }
 
+/// Makes the key files' directory entries durable; syncing a file covers only its contents.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    // `key.pem` has an empty parent, which `File::open` rejects.
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[derive(serde::Deserialize)]
 pub struct Config {
     private_key_path: PathBuf,
@@ -52,7 +68,10 @@ pub struct Config {
 }
 
 impl Config {
-    fn generate_private_key(&self) -> anyhow::Result<()> {
+    fn generate_private_key(
+        &self,
+        sync_dir: impl Fn(&Path) -> std::io::Result<()>,
+    ) -> anyhow::Result<()> {
         use sequoia_openpgp::{
             cert::CertBuilder,
             serialize::{Serialize, SerializeInto},
@@ -110,6 +129,16 @@ impl Config {
             &private_armored[..private_len],
         )?;
 
+        let sync_keys = || {
+            sync_dir(&self.private_key_path).with_context(|| {
+                format!(
+                    "unable to sync the directory holding {}",
+                    self.private_key_path.display()
+                )
+            })
+        };
+        sync_keys().map_err(|err| remove_files(&[&self.private_key_path], err))?;
+
         let public_file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -132,6 +161,8 @@ impl Config {
             &public_armored,
         )
         .map_err(|err| remove_files(&[&self.private_key_path], err))?;
+        sync_keys()
+            .map_err(|err| remove_files(&[&self.private_key_path, &public_key_path], err))?;
 
         tracing::info!(path = %public_key_path.display(), "generated PGP public key");
 
@@ -140,7 +171,7 @@ impl Config {
 
     pub fn build(self) -> anyhow::Result<PGPClient> {
         if !self.private_key_path.exists() {
-            self.generate_private_key()?;
+            self.generate_private_key(sync_parent_dir)?;
         }
 
         let private_key = Cert::from_file(self.private_key_path)?;
@@ -361,6 +392,51 @@ mod tests {
             assert!(key_path.exists());
             assert!(key_path.with_added_extension("pub").exists());
         }
+    }
+
+    #[test]
+    fn should_remove_key_files_when_directory_sync_fails() {
+        for failing_call in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let key_path = dir.path().join("key.asc");
+            let calls = std::cell::Cell::new(0);
+
+            let err = config(&key_path)
+                .generate_private_key(|_| {
+                    calls.set(calls.get() + 1);
+                    let public_exists = key_path.with_added_extension("pub").exists();
+                    assert!(key_path.exists());
+                    assert_eq!(public_exists, calls.get() == 2, "call {}", calls.get());
+                    if calls.get() == failing_call {
+                        Err(std::io::Error::other("dir sync failed"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_err();
+
+            let message = format!("{err:#}");
+            let expected = format!(
+                "unable to sync the directory holding {}",
+                key_path.display()
+            );
+            assert!(
+                message.contains(&expected),
+                "call {failing_call}: {message}"
+            );
+            assert!(message.contains("dir sync failed"), "call {failing_call}");
+            assert!(!key_path.exists(), "call {failing_call}");
+            assert!(
+                !key_path.with_added_extension("pub").exists(),
+                "call {failing_call}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn should_sync_current_directory_for_bare_file_name() {
+        super::sync_parent_dir(std::path::Path::new("key.pem")).unwrap();
     }
 
     #[test]
