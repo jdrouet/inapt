@@ -1,0 +1,39 @@
+name: pin drift
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print drift, do not open issues
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/pin-drift.yml
+      - .github/scripts/pin-drift.sh
+      - tests/e2e_apt_repository.rs
+
+concurrency:
+  group: pin-drift-${{ github.event_name == 'pull_request' && github.ref || 'issues' }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  pin-drift:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint the script
+        run: shellcheck .github/scripts/pin-drift.sh
+      - name: Check pinned images for drift
+        run: bash .github/scripts/pin-drift.sh tests/e2e_apt_repository.rs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PIN_DRIFT_OPEN_ISSUES: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}

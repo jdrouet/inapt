@@ -58,6 +58,8 @@ GITHUB_TOKEN="$(gh auth token)" cargo test --locked --features e2e-docker --test
 
 A token with no extra scopes is enough, because the tests only read public repositories. The tests write the token only into the generated inapt config, never into the image or the logs. An unset or empty `GITHUB_TOKEN` keeps the anonymous behaviour.
 
+The Debian client images are pinned to their multi-arch index digest. The weekly `pin drift` workflow opens one issue per image when its tag moves. To bump a pin, run `docker buildx imagetools inspect --raw debian:<tag> | sha256sum`, prefix the hash with `sha256:`, and replace the digest in `tests/e2e_apt_repository.rs`. GitHub disables scheduled workflows after 60 days without repository activity, so the check can stop silently.
+
 ## Contribution Opportunities
 
 Below are areas where contributions would be valuable.
