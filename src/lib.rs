@@ -8,6 +8,7 @@ mod adapter_apk;
 mod adapter_deb;
 mod adapter_github;
 mod adapter_http_server;
+mod adapter_key_file;
 mod adapter_pgp;
 mod adapter_rsa;
 mod adapter_sqlite;
