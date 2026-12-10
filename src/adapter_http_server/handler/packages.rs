@@ -18,10 +18,7 @@ where
         .apt_repository
         .packages_file(arch.as_str())
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "unable to fetch packages");
-            super::ApiError::internal("unable to fetch packages")
-        })
+        .map_err(|err| super::ApiError::internal("unable to fetch packages", err))
 }
 
 // Example of output
@@ -63,14 +60,12 @@ where
 {
     let data = handler(State(state), Path(arch)).await?;
     let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(data.as_bytes()).map_err(|err| {
-        tracing::error!(error = ?err, "unable to compress response");
-        super::ApiError::internal("unable to compress response")
-    })?;
-    encoder.finish().map_err(|err| {
-        tracing::error!(error = ?err, "unable to compress response");
-        super::ApiError::internal("unable to compress response")
-    })
+    encoder
+        .write_all(data.as_bytes())
+        .map_err(|err| super::ApiError::internal("unable to compress response", err))?;
+    encoder
+        .finish()
+        .map_err(|err| super::ApiError::internal("unable to compress response", err))
 }
 
 #[cfg(test)]

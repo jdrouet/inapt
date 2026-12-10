@@ -3,7 +3,7 @@ use axum::extract::State;
 use crate::adapter_http_server::handler::ApiError;
 use crate::adapter_http_server::{HealthCheck, ServerState};
 
-#[tracing::instrument(skip_all, err(Debug))]
+#[tracing::instrument(skip_all)]
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
 ) -> Result<String, ApiError>
@@ -16,10 +16,7 @@ where
         .apt_repository
         .release_metadata()
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "unable to fetch release");
-            ApiError::internal("unable to fetch release")
-        })?
+        .map_err(|err| ApiError::internal("unable to fetch release", err))?
     else {
         return Err(ApiError::not_found("release not found"));
     };

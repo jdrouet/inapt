@@ -21,10 +21,7 @@ where
         .apk_repository
         .apk_package(&arch, &filename)
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "something went wrong");
-            super::ApiError::internal("unable to fetch APK package")
-        })?;
+        .map_err(|err| super::ApiError::internal("unable to fetch APK package", err))?;
     // Only `.apk` names look like a package request; anything else is an unknown path.
     let item = item.ok_or_else(|| {
         super::ApiError::not_found(if filename.ends_with(".apk") {
@@ -33,10 +30,8 @@ where
             "not found"
         })
     })?;
-    let location = HeaderValue::try_from(item.asset.url).map_err(|err| {
-        tracing::error!(error = ?err, "invalid asset url");
-        super::ApiError::internal("invalid asset url")
-    })?;
+    let location = HeaderValue::try_from(item.asset.url)
+        .map_err(|err| super::ApiError::internal("invalid asset url", err))?;
     Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
 }
 

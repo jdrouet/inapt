@@ -27,10 +27,7 @@ where
         .apt_repository
         .find_architecture_by_hash(&params.hash)
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "unable to find architecture by hash");
-            ApiError::internal("unable to find architecture by hash")
-        })?
+        .map_err(|err| ApiError::internal("unable to find architecture by hash", err))?
     else {
         return Err(ApiError::not_found("hash not found"));
     };
@@ -44,23 +41,16 @@ where
         .apt_repository
         .packages_file(&hash_match.architecture)
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "unable to fetch packages");
-            ApiError::internal("unable to fetch packages")
-        })?;
+        .map_err(|err| ApiError::internal("unable to fetch packages", err))?;
 
     if hash_match.compressed {
         let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(packages_content.as_bytes())
-            .map_err(|err| {
-                tracing::error!(error = ?err, "unable to compress response");
-                ApiError::internal("unable to compress response")
-            })?;
-        let compressed = encoder.finish().map_err(|err| {
-            tracing::error!(error = ?err, "unable to compress response");
-            ApiError::internal("unable to compress response")
-        })?;
+            .map_err(|err| ApiError::internal("unable to compress response", err))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|err| ApiError::internal("unable to compress response", err))?;
         Ok(([(header::CONTENT_TYPE, "application/gzip")], compressed).into_response())
     } else {
         Ok((
@@ -89,10 +79,7 @@ where
         .apt_repository
         .find_translation_by_hash(&params.hash)
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "unable to find translation by hash");
-            ApiError::internal("unable to find translation by hash")
-        })?
+        .map_err(|err| ApiError::internal("unable to find translation by hash", err))?
     else {
         return Err(ApiError::not_found("hash not found"));
     };

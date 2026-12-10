@@ -21,10 +21,7 @@ where
         .apt_repository
         .package(name.as_str(), filename.as_str())
         .await
-        .map_err(|err| {
-            tracing::error!(error = ?err, "something went wrong");
-            super::ApiError::internal("ooops")
-        })?;
+        .map_err(|err| super::ApiError::internal("unable to fetch package", err))?;
     // Only `.deb` names look like a package request; anything else is an unknown path.
     let item = item.ok_or_else(|| {
         super::ApiError::not_found(if filename.ends_with(".deb") {
@@ -33,10 +30,8 @@ where
             "not found"
         })
     })?;
-    let location = HeaderValue::try_from(item.asset.url).map_err(|err| {
-        tracing::error!(error = ?err, "invalid asset url");
-        super::ApiError::internal("invalid asset url")
-    })?;
+    let location = HeaderValue::try_from(item.asset.url)
+        .map_err(|err| super::ApiError::internal("invalid asset url", err))?;
     Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
 }
 

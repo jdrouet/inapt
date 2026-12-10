@@ -7,7 +7,7 @@ use crate::adapter_http_server::{HealthCheck, ServerState};
 /// Serves the signed `APKINDEX.tar.gz` for a given architecture.
 ///
 /// Returns the index with `Content-Type: application/gzip`.
-#[tracing::instrument(skip_all, err(Debug))]
+#[tracing::instrument(skip_all)]
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
     Path(arch): Path<String>,
@@ -17,10 +17,11 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let index = state.apk_repository.apk_index(&arch).await.map_err(|err| {
-        tracing::error!(error = ?err, "unable to fetch APKINDEX");
-        super::ApiError::internal("unable to fetch APKINDEX")
-    })?;
+    let index = state
+        .apk_repository
+        .apk_index(&arch)
+        .await
+        .map_err(|err| super::ApiError::internal("unable to fetch APKINDEX", err))?;
     Ok(([(header::CONTENT_TYPE, "application/gzip")], index))
 }
 
