@@ -3,7 +3,6 @@ name: common
 on:
   merge_group:
     types: [checks_requested]
-  workflow_call:
   pull_request:
   push:
     branches:
