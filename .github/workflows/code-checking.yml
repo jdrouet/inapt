@@ -9,6 +9,10 @@ on:
     branches:
       - main
 
+# Read-only token for every job; grant more per job only when a step needs it.
+permissions:
+  contents: read
+
 env:
   RUSTFLAGS: "-Dwarnings"
 
@@ -45,8 +49,6 @@ jobs:
 
   actionlint:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: run actionlint
