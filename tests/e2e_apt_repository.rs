@@ -525,6 +525,24 @@ if [ "$PACKAGES_ACTUAL" != "$PACKAGES_HASH" ]; then
 fi
 echo "SUCCESS: Packages by-hash endpoint returned matching content!"
 
+PACKAGES_GZ_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/binary-$ARCH/Packages\.gz$" | head -1 | awk '{{print $1}}')
+if [ -z "$PACKAGES_GZ_HASH" ]; then
+    echo "FAILURE: Release lists no SHA256 entry for main/binary-$ARCH/Packages.gz"
+    exit 1
+fi
+echo "Found Packages.gz hash: $PACKAGES_GZ_HASH"
+PACKAGES_GZ_URL="http://{}:3000/dists/stable/main/binary-$ARCH/by-hash/SHA256/$PACKAGES_GZ_HASH"
+if ! curl -sSf --max-time 30 -o /tmp/packages.gz "$PACKAGES_GZ_URL"; then
+    echo "FAILURE: fetching $PACKAGES_GZ_URL failed"
+    exit 1
+fi
+PACKAGES_GZ_ACTUAL=$(sha256sum /tmp/packages.gz | awk '{{print $1}}')
+if [ "$PACKAGES_GZ_ACTUAL" != "$PACKAGES_GZ_HASH" ]; then
+    echo "FAILURE: Packages.gz by-hash body hashes to $PACKAGES_GZ_ACTUAL, Release lists $PACKAGES_GZ_HASH"
+    exit 1
+fi
+echo "SUCCESS: Packages.gz by-hash endpoint returned matching content!"
+
 TRANSLATION_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en$" | head -1 | awk '{{print $1}}')
 if [ -z "$TRANSLATION_HASH" ]; then
     echo "FAILURE: Release lists no SHA256 entry for main/i18n/Translation-en"
@@ -563,6 +581,7 @@ echo "SUCCESS: Translation-en.gz by-hash endpoint returned matching content!"
 
 echo "=== By-hash verification test completed ==="
 "#,
+        inapt_hostname,
         inapt_hostname,
         inapt_hostname,
         inapt_hostname,
@@ -680,6 +699,10 @@ echo "=== By-hash verification test completed ==="
 
     if !logs.contains("SUCCESS: Packages by-hash endpoint") {
         bail!("by-hash verification did not check binary Packages");
+    }
+
+    if !logs.contains("SUCCESS: Packages.gz by-hash") {
+        bail!("by-hash verification did not check binary Packages.gz");
     }
 
     Ok(())
