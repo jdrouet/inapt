@@ -16,8 +16,14 @@ fn parse(config: &str) -> anyhow::Result<inapt::Config> {
 
 #[test]
 fn should_parse_when_loading_the_apt_e2e_config() {
-    parse(&apt::create_test_config(3000, "jdrouet/inapt", "", None))
-        .expect("apt e2e config must parse");
+    parse(&apt::create_test_config(
+        3000,
+        "jdrouet/inapt",
+        "",
+        "",
+        None,
+    ))
+    .expect("apt e2e config must parse");
 }
 
 #[test]
@@ -25,10 +31,23 @@ fn should_parse_when_loading_the_apt_e2e_config_with_github_overrides() {
     parse(&apt::create_test_config(
         3000,
         "does-not/exist",
+        "",
         "timeout = 10\nmax_retry = 0",
         None,
     ))
     .expect("apt e2e config with github overrides must parse");
+}
+
+#[test]
+fn should_parse_when_loading_the_apt_e2e_config_with_a_custom_suite_and_codename() {
+    parse(&apt::create_test_config(
+        3000,
+        "jdrouet/inapt",
+        "suite = \"e2e-custom\"\ncodename = \"kohlrabi\"",
+        "",
+        None,
+    ))
+    .expect("apt e2e config with a custom suite and codename must parse");
 }
 
 #[test]
@@ -44,12 +63,12 @@ fn github_token(config: &str) -> Option<String> {
 #[test]
 fn should_set_the_github_token_only_when_one_is_given_in_the_apt_e2e_config() {
     let token = r#"tok"en\'x"#;
-    let config = apt::create_test_config(3000, "jdrouet/inapt", "", Some(token));
+    let config = apt::create_test_config(3000, "jdrouet/inapt", "", "", Some(token));
     parse(&config).expect("apt e2e config with a token must parse");
     assert_eq!(github_token(&config).as_deref(), Some(token));
 
     for none in [None, Some("")] {
-        let config = apt::create_test_config(3000, "jdrouet/inapt", "", none);
+        let config = apt::create_test_config(3000, "jdrouet/inapt", "", "", none);
         parse(&config).expect("apt e2e config without a token must parse");
         assert_eq!(github_token(&config), None);
     }

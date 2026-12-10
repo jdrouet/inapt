@@ -35,11 +35,16 @@ const DEBIAN_IMAGE: &str = "debian:bookworm";
 const DEBIAN_TRIXIE_IMAGE: &str = "debian:trixie";
 
 /// Start the inapt container
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one distinct test input"
+)]
 async fn start_inapt_container(
     docker: &Docker,
     network_name: &str,
     test_name: &str,
     repository: &str,
+    core_extra: &str,
     github_extra: &str,
     private_key_path: Option<&Path>,
     config_dir: &mut Option<TempDir>,
@@ -49,8 +54,13 @@ async fn start_inapt_container(
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
 
     let github_token = std::env::var("GITHUB_TOKEN").ok();
-    let config_content =
-        e2e_config::create_test_config(3000, repository, github_extra, github_token.as_deref());
+    let config_content = e2e_config::create_test_config(
+        3000,
+        repository,
+        core_extra,
+        github_extra,
+        github_token.as_deref(),
+    );
 
     // Stored in the caller's slot before the container exists, so it is dropped
     // only after cleanup removes the container.
@@ -139,10 +149,15 @@ async fn start_inapt_container(
 }
 
 /// Run apt-get update in a Debian container and verify it works
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is one distinct test input"
+)]
 async fn run_apt_client_test(
     docker: &Docker,
     network_name: &str,
     inapt_hostname: &str,
+    dist: &str,
     test_name: &str,
     extra_checks: &str,
     public_key_path: &Path,
@@ -182,7 +197,7 @@ echo "=== Starting APT client test ==="
 
 # Add the repository, verified against the repo signing key
 echo "Adding inapt repository..."
-echo "deb [signed-by=/etc/apt/keyrings/inapt.asc] http://{}:3000 stable main" > /etc/apt/sources.list.d/inapt.list
+echo "deb [signed-by=/etc/apt/keyrings/inapt.asc] http://{}:3000 {} main" > /etc/apt/sources.list.d/inapt.list
 
 # Show the sources list
 echo "Repository configuration:"
@@ -199,7 +214,7 @@ apt-cache policy inapt || echo "inapt package check done"
 {}
 echo "=== APT client test completed ==="
 "#,
-        inapt_hostname, extra_checks
+        inapt_hostname, dist, extra_checks
     );
 
     let config = ContainerCreateBody {
@@ -256,7 +271,7 @@ echo "=== APT client test completed ==="
         bail!("apt-get update reported a conflicting distribution");
     }
 
-    let reached = format!("http://{}:3000 stable InRelease", inapt_hostname);
+    let reached = format!("http://{}:3000 {} InRelease", inapt_hostname, dist);
     if !logs
         .lines()
         .any(|l| (l.starts_with("Get:") || l.starts_with("Hit:")) && l.contains(&reached))
@@ -299,6 +314,7 @@ async fn test_apt_get_update_against_inapt_repository() {
             test_name,
             "jdrouet/inapt",
             "",
+            "",
             Some(&resources.join("private-key.pem")),
             &mut config_dir,
         )
@@ -313,6 +329,7 @@ async fn test_apt_get_update_against_inapt_repository() {
             &docker,
             &net_id,
             &server_hostname,
+            "stable",
             test_name,
             "",
             &resources.join("public-key.pem"),
@@ -331,6 +348,83 @@ async fn test_apt_get_update_against_inapt_repository() {
     drop(config_dir);
 
     finish_test(result, cleanup_result, "E2E test failed");
+}
+
+const CUSTOM_SUITE: &str = "e2e-custom";
+const CUSTOM_CODENAME: &str = "kohlrabi";
+
+#[tokio::test]
+async fn test_apt_get_update_against_custom_suite_and_codename() {
+    let docker = Docker::connect_with_local_defaults().expect("Failed to connect to Docker");
+    let test_name = &format!("custom-suite-{}", std::process::id());
+
+    let mut inapt_container_id: Option<String> = None;
+    let mut config_dir: Option<TempDir> = None;
+
+    acquire_inapt_image(&docker)
+        .await
+        .expect("Failed to build inapt image");
+    let result = AssertUnwindSafe(async {
+        pull_image(&docker, DEBIAN_IMAGE).await?;
+
+        let net_id = setup_network(&docker, test_name).await?;
+
+        let server_hostname = format!("inapt-e2e-server-{}", test_name);
+        let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
+        let core_extra = format!("suite = \"{CUSTOM_SUITE}\"\ncodename = \"{CUSTOM_CODENAME}\"");
+        let container_id = start_inapt_container(
+            &docker,
+            &net_id,
+            test_name,
+            "jdrouet/inapt",
+            &core_extra,
+            "",
+            Some(&resources.join("private-key.pem")),
+            &mut config_dir,
+        )
+        .await?;
+        inapt_container_id = Some(container_id.clone());
+
+        println!("Waiting for inapt to sync packages from GitHub...");
+        wait_for_log(&docker, &container_id, "apt synchro completed").await?;
+
+        // The suite line must also install the package, not only update.
+        let install_checks = r#"apt-get update -qq
+apt-get install -y -qq --no-install-recommends ca-certificates
+apt-get install -y -qq --no-install-recommends inapt"#;
+        run_apt_client_test(
+            &docker,
+            &net_id,
+            &server_hostname,
+            CUSTOM_SUITE,
+            test_name,
+            install_checks,
+            &resources.join("public-key.pem"),
+            DEBIAN_IMAGE,
+        )
+        .await?;
+
+        run_apt_client_test(
+            &docker,
+            &net_id,
+            &server_hostname,
+            CUSTOM_CODENAME,
+            test_name,
+            "",
+            &resources.join("public-key.pem"),
+            DEBIAN_IMAGE,
+        )
+        .await?;
+
+        Ok::<(), anyhow::Error>(())
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
+    drop(config_dir);
+
+    finish_test(result, cleanup_result, "E2E custom suite test failed");
 }
 
 #[tokio::test]
@@ -358,6 +452,7 @@ async fn test_apt_get_update_with_by_hash() {
             &net_id,
             test_name,
             "jdrouet/inapt",
+            "",
             "",
             Some(&private_key),
             &mut config_dir,
@@ -715,6 +810,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             &net_id,
             test_name,
             "does-not/exist",
+            "",
             "timeout = 10\nmax_retry = 0",
             Some(&private_key),
             &mut config_dir,
@@ -729,6 +825,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
             &docker,
             &net_id,
             &server_hostname,
+            "stable",
             test_name,
             &checks,
             &public_key,
@@ -790,6 +887,7 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
             &net_id,
             test_name,
             "does-not/exist",
+            "",
             "timeout = 10\nmax_retry = 0",
             None,
             &mut config_dir,
@@ -815,6 +913,7 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
             &docker,
             &net_id,
             &server_hostname,
+            "stable",
             test_name,
             &checks,
             &public_key_path,
