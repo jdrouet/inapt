@@ -14,13 +14,40 @@ use futures::{Stream, StreamExt};
 use std::time::Duration;
 use walkdir::WalkDir;
 
-/// Per-test image tag, so concurrent tests and runs never build or remove the same tag.
-pub fn inapt_image(test_name: &str) -> String {
-    format!("inapt-e2e-test:{test_name}")
+/// Per-process image tag, so concurrent test processes never build or remove the same tag.
+pub fn inapt_image() -> String {
+    format!("inapt-e2e-test:{}", std::process::id())
+}
+
+struct ImageUsers {
+    users: usize,
+    build_error: Option<String>,
+}
+
+static IMAGE_USERS: tokio::sync::Mutex<ImageUsers> = tokio::sync::Mutex::const_new(ImageUsers {
+    users: 0,
+    build_error: None,
+});
+
+/// Register a user of the process-wide inapt image, building it if no user holds it.
+/// Every successful call must be paired with one `cleanup`.
+pub async fn acquire_inapt_image(docker: &Docker) -> Result<()> {
+    let mut state = IMAGE_USERS.lock().await;
+    if let Some(err) = &state.build_error {
+        bail!("inapt image build failed earlier in this run: {err}");
+    }
+    if state.users == 0
+        && let Err(err) = build_inapt_image(docker).await
+    {
+        state.build_error = Some(format!("{err:#}"));
+        return Err(err);
+    }
+    state.users += 1;
+    Ok(())
 }
 
 /// Build the inapt Docker image from the project's Dockerfile
-pub async fn build_inapt_image(docker: &Docker, test_name: &str) -> Result<()> {
+async fn build_inapt_image(docker: &Docker) -> Result<()> {
     println!("Building inapt Docker image...");
 
     let mut tar_builder = tar::Builder::new(Vec::new());
@@ -46,7 +73,7 @@ pub async fn build_inapt_image(docker: &Docker, test_name: &str) -> Result<()> {
 
     let build_options = BuildImageOptions {
         dockerfile: "Dockerfile".to_string(),
-        t: Some(inapt_image(test_name)),
+        t: Some(inapt_image()),
         rm: true,
         ..Default::default()
     };
@@ -240,6 +267,7 @@ fn record_removal<T>(
 }
 
 /// Cleanup test resources. Tries every removal and reports all failures together.
+/// The caller must have acquired the image with `acquire_inapt_image`.
 pub async fn cleanup(
     docker: &Docker,
     inapt_container_id: Option<&str>,
@@ -268,11 +296,20 @@ pub async fn cleanup(
     let res = docker.remove_network(&network).await;
     record_removal(&mut failures, format!("network {network}"), res);
 
-    let image = inapt_image(test_name);
-    let res = docker
-        .remove_image(&image, None::<RemoveImageOptions>, None)
-        .await;
-    record_removal(&mut failures, format!("image {image}"), res);
+    // The guard stays held across the removal so a late acquire cannot have its fresh tag removed.
+    let mut state = IMAGE_USERS.lock().await;
+    state.users = state
+        .users
+        .checked_sub(1)
+        .expect("cleanup without acquire_inapt_image");
+    if state.users == 0 {
+        let image = inapt_image();
+        let res = docker
+            .remove_image(&image, None::<RemoveImageOptions>, None)
+            .await;
+        record_removal(&mut failures, format!("image {image}"), res);
+    }
+    drop(state);
 
     if failures.is_empty() {
         Ok(())
