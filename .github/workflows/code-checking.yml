@@ -54,6 +54,7 @@ jobs:
       - name: run actionlint
         # Bump version and checksum together: the checksum is the linux_amd64
         # line of the release's checksums file. Dependabot cannot bump this.
+        # Re-copy the upstream problem matcher on each version bump.
         env:
           ACTIONLINT_VERSION: 1.7.12
           ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -63,4 +64,5 @@ jobs:
           echo "${ACTIONLINT_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           shellcheck --version
+          echo "::add-matcher::.github/actionlint-matcher.json"
           "$RUNNER_TEMP/actionlint" -color
