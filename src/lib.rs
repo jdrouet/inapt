@@ -35,8 +35,9 @@ impl Config {
     pub fn from_path(path: impl Into<std::path::PathBuf>) -> anyhow::Result<Self> {
         let path = path.into();
         let (config, unknown) = Self::load(&path)?;
+        let shown = display_path(&path);
         for field in unknown {
-            ::tracing::warn!(path = %path.display(), %field, "ignoring unknown config field");
+            ::tracing::warn!(path = %shown.display(), %field, "ignoring unknown config field");
         }
         Ok(config)
     }
@@ -44,14 +45,15 @@ impl Config {
     /// Loads the config and returns the dotted paths of unknown fields, in file order.
     pub fn load(path: impl Into<std::path::PathBuf>) -> anyhow::Result<(Self, Vec<String>)> {
         let path = path.into();
+        let shown = display_path(&path);
         let bytes = std::fs::read(&path)
-            .with_context(|| format!("unable to read file {}", path.display()))?;
+            .with_context(|| format!("unable to read file {}", shown.display()))?;
         let content = String::from_utf8(bytes)
-            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
+            .with_context(|| format!("config file {} is not valid UTF-8", shown.display()))?;
         let mut unknown = Vec::new();
         let config = toml::Deserializer::parse(&content)
             .and_then(|de| serde_ignored::deserialize(de, |field| unknown.push(field.to_string())))
-            .with_context(|| format!("invalid config file {}", path.display()))?;
+            .with_context(|| format!("invalid config file {}", shown.display()))?;
         Ok((config, unknown))
     }
 
@@ -93,6 +95,16 @@ impl Config {
                 .with_apk_repository(apk_repository_service)
                 .build()?,
         })
+    }
+}
+
+/// Relative paths are shown absolute so the operator sees which directory was searched;
+/// absolute ones are shown as given. Only the message changes, never the file read.
+fn display_path(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_relative() {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -218,6 +230,35 @@ path = "/tmp/inapt.db"
                     .map(|e| e.kind()),
                 Some(std::io::ErrorKind::NotFound)
             ),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn should_show_the_absolute_path_when_a_relative_config_is_missing() {
+        let err = Config::load("./missing-config-342/config.toml")
+            .err()
+            .expect("missing file was accepted");
+        let expected = std::env::current_dir()
+            .unwrap()
+            .join("missing-config-342/config.toml");
+        assert_eq!(
+            err.to_string(),
+            format!("unable to read file {}", expected.display()),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn should_show_an_absolute_config_path_unchanged_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("{}//./missing.toml", dir.path().display());
+        let err = Config::load(&path)
+            .err()
+            .expect("missing file was accepted");
+        assert_eq!(
+            err.to_string(),
+            format!("unable to read file {path}"),
             "{err:#}"
         );
     }
