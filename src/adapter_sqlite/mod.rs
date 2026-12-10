@@ -516,7 +516,7 @@ impl SqliteStorage {
         use std::collections::HashSet;
         use std::io::Write;
 
-        // Entries are per package name, not per architecture.
+        // One entry per package name; the first architecture seen supplies the description.
         let mut seen_packages: HashSet<String> = HashSet::new();
         let mut entries = Vec::new();
 
@@ -533,7 +533,7 @@ impl SqliteStorage {
             }
         }
 
-        // Sorted so the content, and the hashes derived from it, are deterministic.
+        // Sorted by name, as the served Translation file and the sync-time hashes are.
         entries.sort_by(|a, b| a.package.cmp(&b.package));
 
         let content = entries
@@ -1020,7 +1020,7 @@ mod tests {
 
         let storage = create_test_storage().await;
 
-        // First mark the release as scanned (creates the release record)
+        // Assets reference the release row, so the release must be recorded first.
         storage
             .mark_releases_scanned(
                 crate::domain::prelude::ReleaseKind::Deb,
@@ -1054,7 +1054,7 @@ mod tests {
 
         let storage = create_test_storage().await;
 
-        // First mark the releases as scanned (creates the release records)
+        // Assets reference the release row, so the release must be recorded first.
         storage
             .mark_releases_scanned(
                 crate::domain::prelude::ReleaseKind::Deb,
@@ -1128,7 +1128,7 @@ mod tests {
             assert_eq!(found.as_ref().unwrap().origin, "Test");
         }
 
-        // Create new storage instance from same database - should load from DB
+        // A fresh instance must load the release from the database, not from the cache.
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
 
@@ -1515,7 +1515,7 @@ mod tests {
         let package_v1 = create_test_apk_package(200, 1);
         storage.insert_apk_packages(&[package_v1]).await.unwrap();
 
-        // Insert with same asset_id but different version
+        // Same asset id: the second insert replaces the first.
         let mut package_v2 = create_test_apk_package(200, 1);
         package_v2.metadata.version = "2.0.0-r0".to_string();
         storage.insert_apk_packages(&[package_v2]).await.unwrap();
