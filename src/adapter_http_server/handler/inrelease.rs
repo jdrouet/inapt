@@ -2,7 +2,7 @@ use axum::extract::State;
 
 use crate::adapter_http_server::{HealthCheck, ServerState, handler::ApiError};
 
-#[tracing::instrument(skip_all, err(Debug))]
+#[tracing::instrument(skip_all)]
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
 ) -> Result<String, ApiError>
@@ -14,10 +14,7 @@ where
     match state.apt_repository.signed_release_metadata().await {
         Ok(Some(value)) => Ok(value),
         Ok(None) => Err(ApiError::not_found("release not found")),
-        Err(err) => {
-            tracing::error!(error = ?err, "unable to fetch signed release");
-            Err(ApiError::internal("unable to fetch signed release"))
-        }
+        Err(err) => Err(ApiError::internal("unable to fetch signed release", err)),
     }
 }
 

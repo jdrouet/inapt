@@ -100,10 +100,7 @@ where
             .apt_repository
             .translation_file()
             .await
-            .map_err(|err| {
-                tracing::error!(error = ?err, "unable to fetch translation file");
-                super::ApiError::internal("unable to fetch translation file")
-            })?
+            .map_err(|err| super::ApiError::internal("unable to fetch translation file", err))?
     } else {
         String::new()
     };
@@ -118,12 +115,10 @@ where
             }
             let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
             encoder.write_all(content.as_bytes()).map_err(|err| {
-                tracing::error!(error = ?err, "unable to compress translation file");
-                super::ApiError::internal("unable to compress translation file")
+                super::ApiError::internal("unable to compress translation file", err)
             })?;
             let compressed = encoder.finish().map_err(|err| {
-                tracing::error!(error = ?err, "unable to compress translation file");
-                super::ApiError::internal("unable to compress translation file")
+                super::ApiError::internal("unable to compress translation file", err)
             })?;
             ([(header::CONTENT_TYPE, "application/gzip")], compressed).into_response()
         }

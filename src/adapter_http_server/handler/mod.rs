@@ -95,14 +95,16 @@ where
 struct ApiError {
     status_code: axum::http::StatusCode,
     message: Cow<'static, str>,
+    source: Option<anyhow::Error>,
 }
 
 impl ApiError {
     #[inline]
-    fn internal(message: impl Into<Cow<'static, str>>) -> Self {
+    fn internal(message: impl Into<Cow<'static, str>>, source: impl Into<anyhow::Error>) -> Self {
         Self {
             status_code: axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
+            source: Some(source.into()),
         }
     }
 
@@ -111,14 +113,18 @@ impl ApiError {
         Self {
             status_code: axum::http::StatusCode::NOT_FOUND,
             message: message.into(),
+            source: None,
         }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
-        // The 5xx message is discarded here; callers must log the underlying error themselves.
+        // Each 5xx is logged once here with its source; handlers must not log it again.
         if self.status_code.is_server_error() {
+            if let Some(err) = &self.source {
+                tracing::error!(error = ?err, "{}", self.message);
+            }
             return (self.status_code, "internal server error").into_response();
         }
         (self.status_code, self.message).into_response()
@@ -150,9 +156,11 @@ mod tests {
 
     #[tokio::test]
     async fn should_hide_message_when_internal_error() {
-        let response =
-            super::ApiError::internal("open /var/lib/inapt/secret.key: permission denied")
-                .into_response();
+        let response = super::ApiError::internal(
+            "unable to read key",
+            anyhow::anyhow!("open /var/lib/inapt/secret.key: permission denied"),
+        )
+        .into_response();
         assert_eq!(
             response.status(),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR
@@ -193,17 +201,7 @@ mod tests {
     }
 
     async fn serve(suite: &str, codename: &str) -> std::net::SocketAddr {
-        let app = super::build(suite, codename).with_state(ServerState {
-            apt_repository: mock_apt(),
-            apk_repository: mock_apk(),
-            health_checker: MockHealthCheck,
-        });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
-            listener, app,
-        )));
-        addr
+        serve_with(suite, codename, mock_apt(), mock_apk()).await
     }
 
     #[tokio::test]
@@ -252,6 +250,150 @@ mod tests {
                     "{suite}/{codename} {path}"
                 );
             }
+        }
+    }
+
+    fn storage_error() -> anyhow::Error {
+        anyhow::anyhow!("permission denied").context("loading from storage")
+    }
+
+    fn failing_apt() -> MockAptRepositoryService {
+        let mut apt = MockAptRepositoryService::new();
+        apt.expect_clone().returning(failing_apt);
+        apt.expect_release_metadata()
+            .returning(|| Box::pin(async { Err(storage_error()) }));
+        apt.expect_signed_release_metadata()
+            .returning(|| Box::pin(async { Err(storage_error()) }));
+        apt.expect_release_gpg_signature()
+            .returning(|| Box::pin(async { Err(storage_error()) }));
+        apt.expect_packages_file()
+            .returning(|_| Box::pin(async { Err(storage_error()) }));
+        apt.expect_package()
+            .returning(|_, _| Box::pin(async { Err(storage_error()) }));
+        apt
+    }
+
+    fn failing_apk() -> MockApkRepositoryService {
+        let mut apk = MockApkRepositoryService::new();
+        apk.expect_clone().returning(failing_apk);
+        apk.expect_apk_index()
+            .returning(|_| Box::pin(async { Err(storage_error()) }));
+        apk.expect_apk_package()
+            .returning(|_, _| Box::pin(async { Err(storage_error()) }));
+        apk
+    }
+
+    fn empty_apt() -> MockAptRepositoryService {
+        let mut apt = MockAptRepositoryService::new();
+        apt.expect_clone().returning(empty_apt);
+        apt.expect_release_metadata()
+            .returning(|| Box::pin(async { Ok(None) }));
+        apt.expect_signed_release_metadata()
+            .returning(|| Box::pin(async { Ok(None) }));
+        apt.expect_release_gpg_signature()
+            .returning(|| Box::pin(async { Ok(None) }));
+        apt
+    }
+
+    async fn serve_with(
+        suite: &str,
+        codename: &str,
+        apt: MockAptRepositoryService,
+        apk: MockApkRepositoryService,
+    ) -> std::net::SocketAddr {
+        let app = super::build(suite, codename)
+            .layer(super::super::middleware::tracing::layer())
+            .with_state(ServerState {
+                apt_repository: apt,
+                apk_repository: apk,
+                health_checker: MockHealthCheck,
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+            listener, app,
+        )));
+        addr
+    }
+
+    #[tokio::test]
+    async fn should_log_one_error_per_failed_request() {
+        const DENIED: &str = "permission denied";
+        type Row<'a> = (bool, &'a str, u16, usize, &'a [&'a str]);
+        let rows: [Row; 10] = [
+            (
+                true,
+                "/dists/stable/Release",
+                500,
+                1,
+                &["unable to fetch release", DENIED],
+            ),
+            (false, "/dists/stable/Release", 404, 0, &[]),
+            (
+                true,
+                "/dists/stable/InRelease",
+                500,
+                1,
+                &["unable to fetch signed release", DENIED],
+            ),
+            (false, "/dists/stable/InRelease", 404, 0, &[]),
+            (
+                true,
+                "/dists/stable/Release.gpg",
+                500,
+                1,
+                &["unable to fetch release signature", DENIED],
+            ),
+            (false, "/dists/stable/Release.gpg", 404, 0, &[]),
+            (
+                true,
+                "/amd64/APKINDEX.tar.gz",
+                500,
+                1,
+                &["unable to fetch APKINDEX", DENIED],
+            ),
+            (
+                true,
+                "/dists/stable/main/binary-amd64/Packages",
+                500,
+                1,
+                &["unable to fetch packages", DENIED],
+            ),
+            (
+                true,
+                "/pool/main/h/hello/hello_1.0_amd64.deb",
+                500,
+                1,
+                &["unable to fetch package", DENIED],
+            ),
+            (
+                true,
+                "/x86_64/busybox.apk",
+                500,
+                1,
+                &["unable to fetch APK package", DENIED],
+            ),
+        ];
+        for (failing, path, status, error_lines, needles) in rows {
+            let logs = crate::tracing::testing::capture_logs();
+            let (apt, apk) = if failing {
+                (failing_apt(), failing_apk())
+            } else {
+                (empty_apt(), mock_apk())
+            };
+            let addr = serve_with("stable", "stable", apt, apk).await;
+            let response = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+            assert_eq!(response.status().as_u16(), status, "{path}");
+            let text = logs.text();
+            assert_eq!(
+                text.matches(" ERROR ").count(),
+                error_lines,
+                "{path}\n{text}"
+            );
+            for needle in needles {
+                assert!(text.contains(needle), "{path} missing {needle}\n{text}");
+            }
+            assert!(text.contains("request started"), "{path}\n{text}");
         }
     }
 }
