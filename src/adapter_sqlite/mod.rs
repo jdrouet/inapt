@@ -822,6 +822,7 @@ mod tests {
     use sha2::Digest;
 
     use super::*;
+    use crate::domain::entity::TranslationEntry;
     use crate::domain::prelude::{
         ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
         MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
@@ -1029,6 +1030,80 @@ mod tests {
 
         let packages = storage.list_all_packages().await.unwrap();
         assert_eq!(packages.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn should_reload_translation_metadata_with_lowest_architecture_description() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        let package = |asset_id: u64, arch: &str, description: &str| {
+            let mut package = create_test_package(asset_id, 1);
+            package.metadata.control.package = "tool".to_string();
+            package.metadata.control.architecture = arch.to_string();
+            package.metadata.control.description = vec![description.to_string()];
+            package.asset.filename = format!("tool_1.0.0_{arch}.deb");
+            package
+        };
+        let amd64 = package(1, "amd64", "Amd64 tool");
+        let arm64 = package(2, "arm64", "Arm64 tool");
+        let architecture = |name: &str| ArchitectureMetadata {
+            name: name.to_string(),
+            plain_md5: "md5".to_string(),
+            plain_sha256: "sha".to_string(),
+            plain_size: 1,
+            compressed_md5: "md5".to_string(),
+            compressed_sha256: "sha".to_string(),
+            compressed_size: 1,
+            packages: vec![],
+        };
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .mark_releases_scanned(
+                    ReleaseKind::Deb,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap();
+            storage
+                .insert_packages(&[amd64.clone(), arm64])
+                .await
+                .unwrap();
+            storage
+                .insert_release(ReleaseMetadata {
+                    origin: "Test".into(),
+                    label: "TestLabel".into(),
+                    suite: "stable".into(),
+                    version: "1.0".into(),
+                    codename: "test".into(),
+                    date: Utc::now(),
+                    architectures: vec![architecture("arm64"), architecture("amd64")],
+                    components: vec!["main".to_string()],
+                    description: "Test repo".into(),
+                    translation: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let reloaded = storage.find_latest_release().await.unwrap();
+
+        let expected = TranslationEntry {
+            package: "tool".into(),
+            description_md5: amd64.metadata.control.description_md5(),
+            description: vec!["Amd64 tool".into()],
+        }
+        .to_string();
+        assert_eq!(
+            reloaded.translation.plain_sha256,
+            hex::encode(sha2::Sha256::digest(expected.as_bytes()))
+        );
+        assert_eq!(reloaded.translation.plain_size, expected.len() as u64);
     }
 
     #[tokio::test]
