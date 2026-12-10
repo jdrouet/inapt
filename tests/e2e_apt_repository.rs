@@ -13,7 +13,7 @@ use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
     CreateContainerOptions, DownloadFromContainerOptionsBuilder, LogsOptions,
-    RemoveContainerOptions, StartContainerOptions, WaitContainerOptions,
+    RemoveContainerOptions, StartContainerOptions,
 };
 use futures::{FutureExt, StreamExt};
 use std::io::Read;
@@ -27,7 +27,8 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_log,
+    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_exit,
+    wait_for_log,
 };
 
 const DEBIAN_IMAGE: &str = "debian:bookworm";
@@ -229,23 +230,7 @@ echo "=== APT client test completed ==="
         .context("Failed to start APT client container")?;
 
     // Wait for the container to finish and collect logs
-    let mut wait_stream = docker.wait_container(
-        &container.id,
-        Some(WaitContainerOptions {
-            condition: "not-running".to_string(),
-        }),
-    );
-
-    let mut exit_code: Option<i64> = None;
-    while let Some(result) = wait_stream.next().await {
-        match result {
-            Ok(response) => exit_code = Some(response.status_code),
-            Err(bollard::errors::Error::DockerContainerWaitError { code, .. }) => {
-                exit_code = Some(code);
-            }
-            Err(e) => eprintln!("Wait error: {}", e),
-        }
-    }
+    let exit_code = wait_for_exit(docker, &container.id).await?;
 
     // Get logs
     let log_options = LogsOptions {
@@ -644,23 +629,7 @@ echo "=== By-hash verification test completed ==="
     );
 
     // Wait for completion
-    let mut wait_stream = docker.wait_container(
-        &container.id,
-        Some(WaitContainerOptions {
-            condition: "not-running".to_string(),
-        }),
-    );
-
-    let mut exit_code: Option<i64> = None;
-    while let Some(result) = wait_stream.next().await {
-        match result {
-            Ok(response) => exit_code = Some(response.status_code),
-            Err(bollard::errors::Error::DockerContainerWaitError { code, .. }) => {
-                exit_code = Some(code);
-            }
-            Err(e) => eprintln!("Wait error: {}", e),
-        }
-    }
+    let exit_code = wait_for_exit(docker, &container.id).await?;
 
     // Get logs
     let log_options = LogsOptions {
