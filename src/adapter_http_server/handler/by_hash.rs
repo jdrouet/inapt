@@ -606,6 +606,39 @@ mod tests {
         mock
     }
 
+    fn sequenced_service(
+        first: ReleaseMetadata,
+        later: ReleaseMetadata,
+        loads: Arc<AtomicUsize>,
+    ) -> AptRepositoryService<
+        chrono::Utc,
+        MockPackageSource,
+        MockReleaseStore,
+        MockDebMetadataExtractor,
+        NoPgp,
+        MockReleaseTracker,
+        MockPackageStore,
+    > {
+        AptRepositoryService {
+            config: Arc::new(Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec![],
+            }),
+            clock: PhantomData,
+            package_source: mock_source(),
+            release_storage: sequenced_store(first, later, loads),
+            deb_extractor: mock_extractor(),
+            pgp_cipher: NoPgp,
+            release_tracker: MockReleaseTracker::new(),
+            package_store: MockPackageStore::new(),
+        }
+    }
+
     #[tokio::test]
     async fn should_serve_translation_by_hash_from_matched_release_when_sync_lands_between_loads() {
         let a = release_with("Alpha tool");
@@ -621,24 +654,7 @@ mod tests {
             a.translation.compressed_sha256.clone(),
         ] {
             let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = AptRepositoryService {
-                config: Arc::new(Config {
-                    origin: "o".into(),
-                    label: "l".into(),
-                    suite: "s".into(),
-                    version: "v".into(),
-                    codename: "c".into(),
-                    description: "d".into(),
-                    repositories: vec![],
-                }),
-                clock: PhantomData::<chrono::Utc>,
-                package_source: mock_source(),
-                release_storage: sequenced_store(a.clone(), b.clone(), loads.clone()),
-                deb_extractor: mock_extractor(),
-                pgp_cipher: NoPgp,
-                release_tracker: MockReleaseTracker::new(),
-                package_store: MockPackageStore::new(),
-            };
+            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
 
             let response = super::translation_handler(
                 State(ServerState {
@@ -673,24 +689,7 @@ mod tests {
             a_arch.compressed_sha256.clone(),
         ] {
             let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = AptRepositoryService {
-                config: Arc::new(Config {
-                    origin: "o".into(),
-                    label: "l".into(),
-                    suite: "s".into(),
-                    version: "v".into(),
-                    codename: "c".into(),
-                    description: "d".into(),
-                    repositories: vec![],
-                }),
-                clock: PhantomData::<chrono::Utc>,
-                package_source: mock_source(),
-                release_storage: sequenced_store(a.clone(), b.clone(), loads.clone()),
-                deb_extractor: mock_extractor(),
-                pgp_cipher: NoPgp,
-                release_tracker: MockReleaseTracker::new(),
-                package_store: MockPackageStore::new(),
-            };
+            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
 
             let response = super::handler(
                 State(ServerState {
