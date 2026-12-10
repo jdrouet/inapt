@@ -41,7 +41,8 @@ async fn start_inapt_container(
     repository: &str,
     github_extra: &str,
     private_key_path: Option<&Path>,
-) -> Result<(String, TempDir)> {
+    config_dir: &mut Option<TempDir>,
+) -> Result<String> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
@@ -50,10 +51,13 @@ async fn start_inapt_container(
     let config_content =
         e2e_config::create_test_config(3000, repository, github_extra, github_token.as_deref());
 
-    // Create a temp directory for the config
-    let temp_dir = tempfile::Builder::new()
-        .prefix("inapt-e2e-config-")
-        .tempdir()?;
+    // Stored in the caller's slot before the container exists, so it is dropped
+    // only after cleanup removes the container.
+    let temp_dir = config_dir.insert(
+        tempfile::Builder::new()
+            .prefix("inapt-e2e-config-")
+            .tempdir()?,
+    );
     let config_path = temp_dir.path().join("config.toml");
     std::fs::write(&config_path, config_content)?;
 
@@ -130,7 +134,7 @@ async fn start_inapt_container(
     // The server logs this once its listener is bound.
     wait_for_log(docker, &container.id, "starting server").await?;
 
-    Ok((container.id, temp_dir))
+    Ok(container.id)
 }
 
 /// Run apt-get update in a Debian container and verify it works
@@ -322,16 +326,16 @@ async fn test_apt_get_update_against_inapt_repository() {
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
-        let (container_id, dir) = start_inapt_container(
+        let container_id = start_inapt_container(
             &docker,
             &net_id,
             test_name,
             "jdrouet/inapt",
             "",
             Some(&resources.join("private-key.pem")),
+            &mut config_dir,
         )
         .await?;
-        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -382,16 +386,16 @@ async fn test_apt_get_update_with_by_hash() {
         // Start inapt container
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let private_key = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/private-key.pem");
-        let (container_id, dir) = start_inapt_container(
+        let container_id = start_inapt_container(
             &docker,
             &net_id,
             test_name,
             "jdrouet/inapt",
             "",
             Some(&private_key),
+            &mut config_dir,
         )
         .await?;
-        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
@@ -796,16 +800,16 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         let (public_key, private_key) = generate_key(keys.path())?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let (container_id, dir) = start_inapt_container(
+        let container_id = start_inapt_container(
             &docker,
             &net_id,
             test_name,
             "does-not/exist",
             "timeout = 10\nmax_retry = 0",
             Some(&private_key),
+            &mut config_dir,
         )
         .await?;
-        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         wait_for_log(&docker, &container_id, "apt synchro failed").await?;
@@ -872,16 +876,16 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
         let net_id = setup_network(&docker, test_name).await?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let (container_id, dir) = start_inapt_container(
+        let container_id = start_inapt_container(
             &docker,
             &net_id,
             test_name,
             "does-not/exist",
             "timeout = 10\nmax_retry = 0",
             None,
+            &mut config_dir,
         )
         .await?;
-        config_dir = Some(dir);
         inapt_container_id = Some(container_id.clone());
 
         wait_for_log(&docker, &container_id, "generated PGP public key").await?;
