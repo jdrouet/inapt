@@ -174,9 +174,9 @@ You can leave out the `core`, `github`, `http_server` and `worker` sections to u
 | `github` | `timeout` | Request timeout (seconds) | `60` |
 | `http_server` | `address` | Bind address | `0.0.0.0` |
 | `http_server` | `port` | Bind port | `3000` |
-| `pgp_cipher` | `private_key_path` | Path to GPG private key | required |
+| `pgp_cipher` | `private_key_path` | Path to the PGP private key. Generated at startup if the file is missing, with the armored public key written to `<private_key_path>.pub` | required |
 | `pgp_cipher` | `passphrase` | Key passphrase | optional |
-| `rsa_signer` | `private_key_path` | Path to the APK signing key (RSA, PKCS#1 PEM). Generated at startup if the file is missing | required |
+| `rsa_signer` | `private_key_path` | Path to the APK signing key (RSA, PKCS#1 PEM). Generated at startup if the file is missing, with the SPKI PEM public key written to `<private_key_path>.pub` | required |
 | `rsa_signer` | `key_name` | Key file name that clients store under `/etc/apk/keys/` | `inapt.rsa.pub` |
 | `sqlite` | `path` | SQLite database path | required |
 | `worker` | `interval` | Sync interval (seconds), must be greater than 0 | `43200` (12h) |
