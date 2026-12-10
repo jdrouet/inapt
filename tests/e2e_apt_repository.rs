@@ -12,8 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
-    CreateContainerOptions, DownloadFromContainerOptionsBuilder, LogsOptions,
-    RemoveContainerOptions, StartContainerOptions,
+    CreateContainerOptions, DownloadFromContainerOptionsBuilder, RemoveContainerOptions,
+    StartContainerOptions,
 };
 use futures::{FutureExt, StreamExt};
 use std::io::Read;
@@ -27,8 +27,8 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_exit,
-    wait_for_log,
+    build_inapt_image, cleanup, container_logs, finish_test, inapt_image, pull_image,
+    setup_network, wait_for_exit, wait_for_log,
 };
 
 const DEBIAN_IMAGE: &str = "debian:bookworm";
@@ -232,26 +232,7 @@ echo "=== APT client test completed ==="
     // Wait for the container to finish and collect logs
     let exit_code = wait_for_exit(docker, &container.id).await?;
 
-    // Get logs
-    let log_options = LogsOptions {
-        stdout: true,
-        stderr: true,
-        ..Default::default()
-    };
-
-    let mut logs_stream = docker.logs(&container.id, Some(log_options));
-    let mut logs = String::new();
-
-    while let Some(result) = logs_stream.next().await {
-        match result {
-            Ok(output) => {
-                logs.push_str(&output.to_string());
-            }
-            Err(e) => {
-                eprintln!("Log error: {}", e);
-            }
-        }
-    }
+    let logs = container_logs(docker, &container.id).await;
 
     println!("=== Client container logs ===\n{}", logs);
 
@@ -399,18 +380,7 @@ async fn test_apt_get_update_with_by_hash() {
         );
 
         // Always get logs
-        let log_options = LogsOptions {
-            stdout: true,
-            stderr: true,
-            ..Default::default()
-        };
-        let mut logs_stream = docker.logs(&container_id, Some(log_options));
-        let mut logs = String::new();
-        while let Some(result) = logs_stream.next().await {
-            if let Ok(output) = result {
-                logs.push_str(&output.to_string());
-            }
-        }
+        let logs = container_logs(&docker, &container_id).await;
         println!("Server logs:\n{}", logs);
 
         if !is_running {
@@ -650,21 +620,7 @@ echo "=== By-hash verification test completed ==="
     // Wait for completion
     let exit_code = wait_for_exit(docker, &container.id).await?;
 
-    // Get logs
-    let log_options = LogsOptions {
-        stdout: true,
-        stderr: true,
-        ..Default::default()
-    };
-
-    let mut logs_stream = docker.logs(&container.id, Some(log_options));
-    let mut logs = String::new();
-
-    while let Some(result) = logs_stream.next().await {
-        if let Ok(output) = result {
-            logs.push_str(&output.to_string());
-        }
-    }
+    let logs = container_logs(docker, &container.id).await;
 
     println!("=== By-hash client container logs ===\n{}", logs);
 

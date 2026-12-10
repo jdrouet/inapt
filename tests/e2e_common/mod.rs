@@ -2,6 +2,7 @@
 //! It has no `main.rs`, so cargo does not build it as its own test target.
 
 use anyhow::{Context, Result, bail};
+use bollard::container::LogOutput;
 use bollard::models::NetworkCreateRequest;
 use bollard::query_parameters::{
     BuildImageOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions,
@@ -9,7 +10,7 @@ use bollard::query_parameters::{
 };
 use bollard::{Docker, body_full};
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use std::time::Duration;
 use walkdir::WalkDir;
 
@@ -293,6 +294,21 @@ fn record_removal_ignores_only_404() {
     assert_eq!(failures, ["c: Docker responded with status code 409: m"]);
 }
 
+#[test]
+fn collect_logs_reports_stream_error() {
+    let out = |s: &'static str| Ok(LogOutput::StdOut { message: s.into() });
+    let err = Err(bollard::errors::Error::DockerResponseServerError {
+        status_code: 500,
+        message: "boom".into(),
+    });
+    let stream = futures::stream::iter([out("a\n"), err, out("b\n")]);
+    let logs = futures::executor::block_on(collect_logs(stream));
+    assert_eq!(
+        logs,
+        "a\n\n[log stream error: Docker responded with status code 500: boom]\n"
+    );
+}
+
 /// Bounds only the client run, which normally takes seconds; leaves wide margin for a loaded host.
 const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -320,18 +336,7 @@ pub async fn wait_for_exit(docker: &Docker, container_id: &str) -> Result<Option
     match tokio::time::timeout(CLIENT_EXIT_TIMEOUT, wait).await {
         Ok(exit_code) => Ok(exit_code),
         Err(_) => {
-            let mut logs = String::new();
-            let mut stream = docker.logs(
-                container_id,
-                Some(LogsOptions {
-                    stdout: true,
-                    stderr: true,
-                    ..Default::default()
-                }),
-            );
-            while let Some(Ok(output)) = stream.next().await {
-                logs.push_str(&output.to_string());
-            }
+            let logs = container_logs(docker, container_id).await;
             bail!(
                 "client container timed out after {}s without exiting; client logs:\n{}",
                 CLIENT_EXIT_TIMEOUT.as_secs(),
@@ -341,23 +346,42 @@ pub async fn wait_for_exit(docker: &Docker, container_id: &str) -> Result<Option
     }
 }
 
+/// Non-follow stdout+stderr snapshot of a container's logs.
+pub async fn container_logs(docker: &Docker, container_id: &str) -> String {
+    collect_logs(docker.logs(
+        container_id,
+        Some(LogsOptions {
+            stdout: true,
+            stderr: true,
+            ..Default::default()
+        }),
+    ))
+    .await
+}
+
+/// A stream error ends the snapshot with a line naming it, so a cut-short log is visible.
+async fn collect_logs(
+    mut stream: impl Stream<Item = Result<LogOutput, bollard::errors::Error>> + Unpin,
+) -> String {
+    let mut logs = String::new();
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(output) => logs.push_str(&output.to_string()),
+            Err(err) => {
+                logs.push_str(&format!("\n[log stream error: {err}]\n"));
+                break;
+            }
+        }
+    }
+    logs
+}
+
 /// Poll the container logs until `needle` appears, failing with the latest logs on timeout.
 pub async fn wait_for_log(docker: &Docker, container_id: &str, needle: &str) -> Result<()> {
     let mut logs = String::new();
     let poll = async {
         loop {
-            let mut stream = docker.logs(
-                container_id,
-                Some(LogsOptions {
-                    stdout: true,
-                    stderr: true,
-                    ..Default::default()
-                }),
-            );
-            logs.clear();
-            while let Some(Ok(output)) = stream.next().await {
-                logs.push_str(&output.to_string());
-            }
+            logs = container_logs(docker, container_id).await;
             if logs.contains(needle) {
                 return;
             }
