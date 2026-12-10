@@ -291,8 +291,9 @@ where
     }
 }
 
-/// Values written to the APT `Release` file header. Date, Architectures and
-/// Components are not configured: inapt sets them when it builds the release.
+/// Core settings shared by the APT and APK services. Every field except
+/// `repositories` fills the APT `Release` header; inapt sets Date,
+/// Architectures and Components itself when it builds the release.
 #[derive(Debug, serde::Deserialize)]
 pub struct Config {
     #[serde(default = "Config::default_origin")]
