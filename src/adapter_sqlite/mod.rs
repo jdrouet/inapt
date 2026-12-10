@@ -509,16 +509,15 @@ impl SqliteStorage {
         Ok(())
     }
 
-    /// Save release metadata to the database
+    /// Saves the release and its architectures in one transaction, so a reader never sees a
+    /// release without its architectures.
     async fn save_release_to_db(&self, entry: &ReleaseMetadata) -> anyhow::Result<i64> {
         let now = Utc::now().to_rfc3339();
 
         let mut tx = self.pool.begin().await?;
 
-        // Insert release_metadata
         let release_id = Self::insert_release_metadata_row(&mut tx, entry, &now).await?;
 
-        // Batch insert architecture_metadata
         Self::insert_architecture_metadata_rows(&mut tx, release_id, &entry.architectures).await?;
 
         tx.commit().await?;
