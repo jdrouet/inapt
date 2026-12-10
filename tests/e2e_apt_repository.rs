@@ -520,26 +520,25 @@ else
     exit 1
 fi
 
-# Extract a SHA256 hash from the Release file and try to fetch via by-hash
-echo "Testing by-hash endpoint..."
-SHA256_HASH=$(echo "$RELEASE_CONTENT" | grep -A100 "SHA256:" | grep "main/binary-" | head -1 | awk '{{print $1}}')
-ARCH=$(echo "$RELEASE_CONTENT" | grep -A100 "SHA256:" | grep "main/binary-" | head -1 | sed 's/.*binary-\([^/]*\).*/\1/')
-
-if [ -n "$SHA256_HASH" ] && [ -n "$ARCH" ]; then
-    echo "Found hash: $SHA256_HASH for architecture: $ARCH"
-    BY_HASH_URL="http://{}:3000/dists/stable/main/binary-$ARCH/by-hash/SHA256/$SHA256_HASH"
-    echo "Fetching: $BY_HASH_URL"
-
-    HTTP_CODE=$(curl -s -o /dev/null -w "%{{http_code}}" "$BY_HASH_URL")
-    if [ "$HTTP_CODE" = "200" ]; then
-        echo "SUCCESS: by-hash endpoint returned 200!"
-    else
-        echo "FAILURE: by-hash endpoint returned $HTTP_CODE"
-        exit 1
-    fi
-else
-    echo "No SHA256 hashes found in Release file (repository might be empty)"
+PACKAGES_LINE=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/binary-[^/]*/Packages$" | head -1)
+if [ -z "$PACKAGES_LINE" ]; then
+    echo "FAILURE: Release lists no SHA256 entry for main/binary-*/Packages"
+    exit 1
 fi
+PACKAGES_HASH=$(echo "$PACKAGES_LINE" | awk '{{print $1}}')
+ARCH=$(echo "$PACKAGES_LINE" | sed 's/.*binary-\([^/]*\)\/Packages$/\1/')
+echo "Found Packages hash: $PACKAGES_HASH for architecture: $ARCH"
+PACKAGES_URL="http://{}:3000/dists/stable/main/binary-$ARCH/by-hash/SHA256/$PACKAGES_HASH"
+if ! curl -sSf --max-time 30 -o /tmp/packages "$PACKAGES_URL"; then
+    echo "FAILURE: fetching $PACKAGES_URL failed"
+    exit 1
+fi
+PACKAGES_ACTUAL=$(sha256sum /tmp/packages | awk '{{print $1}}')
+if [ "$PACKAGES_ACTUAL" != "$PACKAGES_HASH" ]; then
+    echo "FAILURE: Packages by-hash body hashes to $PACKAGES_ACTUAL, Release lists $PACKAGES_HASH"
+    exit 1
+fi
+echo "SUCCESS: Packages by-hash endpoint returned matching content!"
 
 TRANSLATION_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en$" | head -1 | awk '{{print $1}}')
 if [ -z "$TRANSLATION_HASH" ]; then
@@ -708,6 +707,10 @@ echo "=== By-hash verification test completed ==="
 
     if !logs.contains("SUCCESS: Translation-en.gz by-hash") {
         bail!("by-hash verification did not check Translation-en.gz");
+    }
+
+    if !logs.contains("SUCCESS: Packages by-hash endpoint") {
+        bail!("by-hash verification did not check binary Packages");
     }
 
     Ok(())
