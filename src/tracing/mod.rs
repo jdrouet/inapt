@@ -295,7 +295,10 @@ impl TracingProvider {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use std::sync::{Arc, Mutex};
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex, Once};
+
+    use tracing_subscriber::fmt::writer::OptionalWriter;
 
     #[derive(Clone, Default)]
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
@@ -311,10 +314,13 @@ pub(crate) mod testing {
         }
     }
 
-    /// Logs captured on this thread until the value is dropped.
+    thread_local! {
+        static CURRENT: RefCell<Option<LogBuffer>> = const { RefCell::new(None) };
+    }
+
+    /// Logs captured on this thread since `capture_logs` was called.
     pub(crate) struct CapturedLogs {
         buffer: LogBuffer,
-        _guard: ::tracing::subscriber::DefaultGuard,
     }
 
     impl CapturedLogs {
@@ -323,16 +329,31 @@ pub(crate) mod testing {
         }
     }
 
+    // A global subscriber keeps tracing's process-wide callsite interest cache
+    // valid for every test thread; a per-thread default can be cached as "never".
     pub(crate) fn capture_logs() -> CapturedLogs {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(|| OptionalWriter::from(CURRENT.with_borrow(Clone::clone)))
+                .finish();
+            ::tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
         let buffer = LogBuffer::default();
-        let writer = buffer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        CapturedLogs {
-            _guard: ::tracing::subscriber::set_default(subscriber),
-            buffer,
-        }
+        CURRENT.set(Some(buffer.clone()));
+        CapturedLogs { buffer }
+    }
+
+    fn emit_cross_thread_probe() {
+        ::tracing::info!("cross-thread callsite probe");
+    }
+
+    #[test]
+    fn should_capture_event_whose_callsite_was_first_hit_on_another_thread() {
+        let logs = capture_logs();
+        std::thread::spawn(emit_cross_thread_probe).join().unwrap();
+        emit_cross_thread_probe();
+        assert!(logs.text().contains("cross-thread callsite probe"));
     }
 }
