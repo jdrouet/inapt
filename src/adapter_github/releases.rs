@@ -8,6 +8,7 @@ impl super::Client {
         size: u64,
     ) -> anyhow::Result<Option<temp_file::TempFile>> {
         use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
 
         let file = temp_file::empty();
         let mut tmp_file = tokio::fs::OpenOptions::new()
@@ -30,6 +31,8 @@ impl super::Client {
         while let Some(item) = byte_stream.next().await {
             written += tokio::io::copy(&mut item?.as_ref(), &mut tmp_file).await?;
         }
+        // Waits for the last write and surfaces its error, so the file is complete when read.
+        tmp_file.flush().await?;
         // The body length differs from GitHub's asset size: fail so the next sync retries.
         anyhow::ensure!(
             written == size,
@@ -377,6 +380,37 @@ mod tests {
         assert!(
             client.fetch_deb(&deb(3)).await.unwrap().is_some(),
             "matching deb download was rejected"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_return_every_downloaded_byte() {
+        use crate::domain::entity::DebAsset;
+
+        let body: Vec<u8> = (0..256 * 1024 + 123).map(|i| (i % 251) as u8).collect();
+        let served = body.clone();
+        let client = client_for(Router::new().fallback(move || {
+            let served = served.clone();
+            async move { served }
+        }))
+        .await;
+        let deb = DebAsset {
+            repo_owner: "o".into(),
+            repo_name: "r".into(),
+            release_id: 1,
+            asset_id: 1,
+            filename: "a.deb".into(),
+            url: format!("{}/asset", client.base_url),
+            size: body.len() as u64,
+            sha256: None,
+        };
+        let file = client.fetch_deb(&deb).await.unwrap().unwrap();
+        let got = std::fs::read(file.path()).unwrap();
+        assert!(
+            got == body,
+            "downloaded file differs: {} of {} bytes",
+            got.len(),
+            body.len()
         );
     }
 
