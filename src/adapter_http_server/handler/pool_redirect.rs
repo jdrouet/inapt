@@ -6,7 +6,7 @@ use crate::adapter_http_server::{HealthCheck, ServerState};
 
 /// Redirects to the GitHub asset URL for a given Debian package.
 ///
-/// Returns HTTP 308 (Permanent Redirect) pointing to the upstream download URL.
+/// Returns HTTP 302 (Found) pointing to the upstream download URL.
 /// Returns 404 `package not found` for a missing `.deb` name and `not found` for any other unmatched name.
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
@@ -37,11 +37,7 @@ where
         tracing::error!(error = ?err, "invalid asset url");
         super::ApiError::internal("invalid asset url")
     })?;
-    Ok((
-        StatusCode::PERMANENT_REDIRECT,
-        [(header::LOCATION, location)],
-    )
-        .into_response())
+    Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
 }
 
 #[cfg(test)]
@@ -147,10 +143,7 @@ mod tests {
         let mut pkg = package("https://example.com/tool");
         pkg.asset.filename = "tool".to_string();
         let response = call_with("tool", "tool", Some(pkg)).await;
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::PERMANENT_REDIRECT
-        );
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
         assert_eq!(
             response.headers().get("location").unwrap(),
             "https://example.com/tool"
@@ -160,10 +153,7 @@ mod tests {
     #[tokio::test]
     async fn should_redirect_to_asset_url() {
         let response = call("https://example.com/test.deb").await;
-        assert_eq!(
-            response.status(),
-            axum::http::StatusCode::PERMANENT_REDIRECT
-        );
+        assert_eq!(response.status(), axum::http::StatusCode::FOUND);
         assert_eq!(
             response.headers().get("location").unwrap(),
             "https://example.com/test.deb"

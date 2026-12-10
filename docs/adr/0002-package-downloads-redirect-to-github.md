@@ -21,4 +21,4 @@ A streaming proxy mode stays open as a future option, only for private GitHub re
 - inapt carries no download traffic and stores no package files.
 - Clients download from GitHub's CDN.
 - Known cost: for private GitHub repositories, the client needs GitHub credentials to follow the redirect.
-- The redirect status differs today: 308 for `.deb` and 302 for `.apk`. This split is accidental and not part of this decision (tracked in #165).
+- Both `.deb` and `.apk` downloads answer 302 Found, not a permanent redirect, because a release asset URL can change when the asset is replaced.

@@ -17,7 +17,7 @@ Error responses carry a short plain-text body, `Content-Type: text/plain; charse
 | GET | `/dists/stable/main/binary-{arch}/by-hash/SHA256/{hash}` | Packages index selected by SHA256 | 200 |
 | GET | `/dists/stable/main/i18n/by-hash/SHA256/{hash}` | `Translation-en` selected by SHA256 | 200 |
 | GET | `/dists/stable/main/i18n/{filename}` | Translation files | 200 |
-| GET | `/pool/main/{p}/{pkg}/{file}` | `.deb` download | 308 redirect |
+| GET | `/pool/main/{p}/{pkg}/{file}` | `.deb` download | 302 redirect |
 | GET | `/{arch}/APKINDEX.tar.gz` | Signed APK index for an architecture | 200 |
 | GET | `/{arch}/{filename}` | `.apk` download | 302 redirect |
 
@@ -130,12 +130,10 @@ Path parameters:
 
 Redirects the client to the GitHub release asset.
 
-- `308 Permanent Redirect`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
+- `302 Found`. `Location` is the asset download URL on GitHub. No body, no `Content-Type`.
 - `404 Not Found`, body `package not found`: `file` ends in `.deb` and no stored package has this name and file name.
 - `404 Not Found`, body `not found`: `file` does not end in `.deb` and no stored package has this name and file name.
 - `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
-
-The `.deb` route answers 308 while the APK file route answers 302. The difference is accidental and is tracked in [#165](https://github.com/jdrouet/inapt/issues/165).
 
 ## APK
 
@@ -164,7 +162,7 @@ Redirects the client to the GitHub release asset.
 - `404 Not Found`, body `not found`: `filename` does not end in `.apk` and no stored package matches `arch` and `filename`.
 - `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
 
-The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` or `/foo/bar` is looked up like an APK download and gets the responses above. It redirects only if a stored package matches both `arch` and `filename`. When no package matches, such a path gets the body `not found` if its second segment does not end in `.apk`, and `package not found` if it does. The `500` applies as well: the lookup failed, or the stored asset URL is not a valid `Location` header value. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it. The 302 status is tracked with the 308 above in [#165](https://github.com/jdrouet/inapt/issues/165).
+The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` or `/foo/bar` is looked up like an APK download and gets the responses above. It redirects only if a stored package matches both `arch` and `filename`. When no package matches, such a path gets the body `not found` if its second segment does not end in `.apk`, and `package not found` if it does. The `500` applies as well: the lookup failed, or the stored asset URL is not a valid `Location` header value. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it.
 
 ## Unmatched paths
 
