@@ -2,6 +2,7 @@
 pub fn create_test_config(
     inapt_port: u16,
     repository: &str,
+    core_extra: &str,
     github_extra: &str,
     github_token: Option<&str>,
 ) -> String {
@@ -13,6 +14,7 @@ pub fn create_test_config(
     format!(
         r#"[core]
 repositories = ["{}"]
+{}
 
 [github]
 base_url = "https://api.github.com"
@@ -35,6 +37,6 @@ path = "/tmp/inapt.db"
 [worker]
 interval = 3600
 "#,
-        repository, github_extra, token, inapt_port
+        repository, core_extra, github_extra, token, inapt_port
     )
 }
