@@ -1,9 +1,6 @@
-use std::io::Write;
-
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use flate2::write::GzEncoder;
 
 use crate::adapter_http_server::handler::ApiError;
 use crate::adapter_http_server::{HealthCheck, ServerState};
@@ -37,28 +34,12 @@ where
         return Err(ApiError::not_found("hash not found for this architecture"));
     }
 
-    let packages_content = state
-        .apt_repository
-        .packages_file(&hash_match.architecture)
-        .await
-        .map_err(|err| ApiError::internal("unable to fetch packages", err))?;
-
-    if hash_match.compressed {
-        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder
-            .write_all(packages_content.as_bytes())
-            .map_err(|err| ApiError::internal("unable to compress response", err))?;
-        let compressed = encoder
-            .finish()
-            .map_err(|err| ApiError::internal("unable to compress response", err))?;
-        Ok(([(header::CONTENT_TYPE, "application/gzip")], compressed).into_response())
+    let content_type = if hash_match.compressed {
+        "application/gzip"
     } else {
-        Ok((
-            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            packages_content,
-        )
-            .into_response())
-    }
+        "text/plain; charset=utf-8"
+    };
+    Ok(([(header::CONTENT_TYPE, content_type)], hash_match.body).into_response())
 }
 
 #[derive(serde::Deserialize)]
@@ -140,14 +121,10 @@ mod tests {
                     Ok(Some(ArchitectureHashMatch {
                         architecture: "amd64".to_string(),
                         compressed: false,
+                        body: b"Package: test\n".to_vec(),
                     }))
                 })
             });
-        apt_repository
-            .expect_packages_file()
-            .withf(|arch| arch == "amd64")
-            .once()
-            .return_once(|_| Box::pin(async { Ok("Package: test\n".to_string()) }));
 
         let res = super::handler(
             State(ServerState {
@@ -169,6 +146,10 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "text/plain; charset=utf-8"
         );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"Package: test\n");
     }
 
     #[tokio::test]
@@ -183,14 +164,10 @@ mod tests {
                     Ok(Some(ArchitectureHashMatch {
                         architecture: "arm64".to_string(),
                         compressed: true,
+                        body: vec![0x1f, 0x8b, 0x00, 0xff],
                     }))
                 })
             });
-        apt_repository
-            .expect_packages_file()
-            .withf(|arch| arch == "arm64")
-            .once()
-            .return_once(|_| Box::pin(async { Ok("Package: test\n".to_string()) }));
 
         let res = super::handler(
             State(ServerState {
@@ -212,6 +189,10 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "application/gzip"
         );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), [0x1f, 0x8b, 0x00, 0xff]);
     }
 
     #[tokio::test]
@@ -251,6 +232,7 @@ mod tests {
                     Ok(Some(ArchitectureHashMatch {
                         architecture: "arm64".to_string(),
                         compressed: false,
+                        body: Vec::new(),
                     }))
                 })
             });
@@ -585,16 +567,13 @@ mod tests {
     }
 
     fn release_with(description: &str) -> ReleaseMetadata {
-        let architectures = vec![ArchitectureMetadata {
-            name: "amd64".to_string(),
-            plain_md5: String::new(),
-            plain_sha256: String::new(),
-            plain_size: 0,
-            compressed_md5: String::new(),
-            compressed_sha256: String::new(),
-            compressed_size: 0,
-            packages: vec![package(1, "tool", "amd64", &[description])],
-        }];
+        let architectures = vec![
+            ArchitectureMetadata::from_packages(
+                "amd64".into(),
+                vec![package(1, "tool", "amd64", &[description])],
+            )
+            .unwrap(),
+        ];
         ReleaseMetadata {
             origin: "o".into(),
             label: "l".into(),
@@ -627,6 +606,39 @@ mod tests {
         mock
     }
 
+    fn sequenced_service(
+        first: ReleaseMetadata,
+        later: ReleaseMetadata,
+        loads: Arc<AtomicUsize>,
+    ) -> AptRepositoryService<
+        chrono::Utc,
+        MockPackageSource,
+        MockReleaseStore,
+        MockDebMetadataExtractor,
+        NoPgp,
+        MockReleaseTracker,
+        MockPackageStore,
+    > {
+        AptRepositoryService {
+            config: Arc::new(Config {
+                origin: "o".into(),
+                label: "l".into(),
+                suite: "s".into(),
+                version: "v".into(),
+                codename: "c".into(),
+                description: "d".into(),
+                repositories: vec![],
+            }),
+            clock: PhantomData,
+            package_source: mock_source(),
+            release_storage: sequenced_store(first, later, loads),
+            deb_extractor: mock_extractor(),
+            pgp_cipher: NoPgp,
+            release_tracker: MockReleaseTracker::new(),
+            package_store: MockPackageStore::new(),
+        }
+    }
+
     #[tokio::test]
     async fn should_serve_translation_by_hash_from_matched_release_when_sync_lands_between_loads() {
         let a = release_with("Alpha tool");
@@ -642,24 +654,7 @@ mod tests {
             a.translation.compressed_sha256.clone(),
         ] {
             let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = AptRepositoryService {
-                config: Arc::new(Config {
-                    origin: "o".into(),
-                    label: "l".into(),
-                    suite: "s".into(),
-                    version: "v".into(),
-                    codename: "c".into(),
-                    description: "d".into(),
-                    repositories: vec![],
-                }),
-                clock: PhantomData::<chrono::Utc>,
-                package_source: mock_source(),
-                release_storage: sequenced_store(a.clone(), b.clone(), loads.clone()),
-                deb_extractor: mock_extractor(),
-                pgp_cipher: NoPgp,
-                release_tracker: MockReleaseTracker::new(),
-                package_store: MockPackageStore::new(),
-            };
+            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
 
             let response = super::translation_handler(
                 State(ServerState {
@@ -671,6 +666,45 @@ mod tests {
             )
             .await
             .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn should_serve_packages_by_hash_from_matched_release_when_sync_lands_between_loads() {
+        let a = release_with("Alpha tool");
+        let b = release_with("Beta tool");
+        let (a_arch, b_arch) = (&a.architectures[0], &b.architectures[0]);
+        assert_ne!(a_arch.plain_sha256, b_arch.plain_sha256);
+        assert_ne!(a_arch.compressed_sha256, b_arch.compressed_sha256);
+
+        for hash in [
+            a_arch.plain_sha256.clone(),
+            a_arch.compressed_sha256.clone(),
+        ] {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
+
+            let response = super::handler(
+                State(ServerState {
+                    apt_repository,
+                    apk_repository: mock_apk(),
+                    health_checker: MockHealthCheck,
+                }),
+                Path(super::ByHashParams {
+                    arch: "amd64".into(),
+                    hash: hash.clone(),
+                }),
+            )
+            .await
+            .unwrap()
+            .into_response();
 
             assert_eq!(response.status(), axum::http::StatusCode::OK);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
