@@ -234,7 +234,7 @@ fn record_removal<T>(
         | Err(bollard::errors::Error::DockerResponseServerError {
             status_code: 404, ..
         }) => {}
-        Err(err) => failures.push(format!("{what}: {err}")),
+        Err(err) => failures.push(format!("{what}: {:#}", anyhow::Error::from(err))),
     }
 }
 
