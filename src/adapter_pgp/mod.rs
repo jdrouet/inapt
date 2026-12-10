@@ -6,7 +6,7 @@ use std::{
 use anyhow::Context;
 use sequoia_openpgp::{
     Cert,
-    crypto::{KeyPair, Password},
+    crypto::{KeyPair, Password, mem::Protected},
     parse::Parse,
     policy::StandardPolicy,
 };
@@ -53,7 +53,11 @@ pub struct Config {
 
 impl Config {
     fn generate_private_key(&self) -> anyhow::Result<()> {
-        use sequoia_openpgp::{cert::CertBuilder, serialize::Serialize, types::KeyFlags};
+        use sequoia_openpgp::{
+            cert::CertBuilder,
+            serialize::{Serialize, SerializeInto},
+            types::KeyFlags,
+        };
 
         let public_key_path = self.private_key_path.with_added_extension("pub");
         if public_key_path.exists() {
@@ -75,10 +79,11 @@ impl Config {
             .add_storage_encryption_subkey()
             .generate()?;
 
-        let mut private_armored = Vec::new();
-        cert.as_tsk()
-            .armored()
-            .serialize(&mut private_armored)
+        let encoder = cert.as_tsk().armored();
+        // Sized once and never grown: a reallocation would free an un-wiped copy of the key.
+        let mut private_armored = Protected::new(encoder.serialized_len());
+        let private_len = encoder
+            .serialize_into(&mut private_armored)
             .context("unable to serialize PGP private key")?;
 
         let mut public_armored = Vec::new();
@@ -102,7 +107,7 @@ impl Config {
             std::fs::File::sync_all,
             &self.private_key_path,
             "PGP private key",
-            &private_armored,
+            &private_armored[..private_len],
         )?;
 
         let public_file = match std::fs::OpenOptions::new()
