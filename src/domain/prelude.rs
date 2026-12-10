@@ -30,12 +30,9 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
     /// Get the Packages file content for a given architecture.
     fn packages_file(&self, arch: &str) -> impl Future<Output = anyhow::Result<String>> + Send {
         async {
-            let list = self.list_packages(arch).await?;
-            Ok(list
-                .into_iter()
-                .map(|package| package.serialize().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"))
+            Ok(super::entity::packages_content(
+                &self.list_packages(arch).await?,
+            ))
         }
     }
 
@@ -50,8 +47,8 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
         filename: &str,
     ) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
 
-    /// Find architecture metadata by hash (SHA256) for by-hash support.
-    /// Returns the architecture name if the hash matches either plain or compressed Packages file.
+    /// Find architecture metadata by hash (SHA256) for by-hash support. The match carries the
+    /// bytes served under the hash, built from the release that matched it.
     fn find_architecture_by_hash(
         &self,
         hash: &str,
@@ -72,6 +69,8 @@ pub struct ArchitectureHashMatch {
     pub architecture: String,
     /// Whether the hash matched the compressed (.gz) variant
     pub compressed: bool,
+    /// The bytes served under the hash, built from the release that matched it
+    pub body: Vec<u8>,
 }
 
 /// Represents a match found when looking up the Translation-en file by hash.
@@ -120,7 +119,8 @@ mockall::mock! {
             filename: &str,
         ) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
 
-        /// Find architecture metadata by hash (SHA256) for by-hash support.
+        /// Find architecture metadata by hash (SHA256) for by-hash support. The match carries the
+        /// bytes served under the hash, built from the release that matched it.
         fn find_architecture_by_hash(
             &self,
             hash: &str,

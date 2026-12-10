@@ -224,6 +224,31 @@ pub struct ArchitectureMetadata {
     pub packages: Vec<Package>,
 }
 
+impl ArchitectureMetadata {
+    pub fn from_packages(name: String, packages: Vec<Package>) -> std::io::Result<Self> {
+        let content = packages_content(&packages);
+        let compressed = super::gzip(content.as_bytes())?;
+        Ok(Self {
+            name,
+            plain_md5: hex::encode(md5::Md5::digest(content.as_bytes())),
+            plain_sha256: hex::encode(sha2::Sha256::digest(content.as_bytes())),
+            plain_size: content.len() as u64,
+            compressed_md5: hex::encode(md5::Md5::digest(&compressed)),
+            compressed_sha256: hex::encode(sha2::Sha256::digest(&compressed)),
+            compressed_size: compressed.len() as u64,
+            packages,
+        })
+    }
+}
+
+pub fn packages_content(packages: &[Package]) -> String {
+    packages
+        .iter()
+        .map(|package| package.serialize().to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Represents a .deb asset (source, filename, URL, etc.).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DebAsset {
