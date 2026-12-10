@@ -469,32 +469,7 @@ where
         let Some(received) = self.release_storage.find_latest_release().await else {
             return Ok(String::new());
         };
-
-        // Collect unique packages by name (deduplicate across architectures)
-        let mut seen_packages: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut entries = Vec::new();
-
-        for arch in &received.architectures {
-            for package in &arch.packages {
-                let pkg_name = &package.metadata.control.package;
-                if seen_packages.insert(pkg_name.clone()) {
-                    entries.push(entity::TranslationEntry {
-                        package: pkg_name.clone(),
-                        description_md5: package.metadata.control.description_md5(),
-                        description: package.metadata.control.description.clone(),
-                    });
-                }
-            }
-        }
-
-        // Sort entries by package name for consistent output
-        entries.sort_by(|a, b| a.package.cmp(&b.package));
-
-        Ok(entries
-            .into_iter()
-            .map(|entry| entry.to_string())
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Ok(entity::translation_content(&received.architectures))
     }
 }
 
@@ -727,8 +702,7 @@ impl ReleaseMetadataBuilder {
             .map(|(name, values)| values.build(name))
             .collect::<Result<_, _>>()?;
 
-        // Build translation metadata from all packages
-        let translation = Self::build_translation_metadata(&architectures)?;
+        let translation = entity::TranslationMetadata::from_architectures(&architectures)?;
 
         Ok(entity::ReleaseMetadata {
             origin: self.config.origin.clone(),
@@ -741,60 +715,6 @@ impl ReleaseMetadataBuilder {
             components: vec!["main".into()],
             description: self.config.description.clone(),
             translation,
-        })
-    }
-
-    fn build_translation_metadata(
-        architectures: &[entity::ArchitectureMetadata],
-    ) -> anyhow::Result<entity::TranslationMetadata> {
-        // Collect unique packages by name (deduplicate across architectures)
-        let mut seen_packages: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut entries = Vec::new();
-
-        for arch in architectures {
-            for package in &arch.packages {
-                let pkg_name = &package.metadata.control.package;
-                if seen_packages.insert(pkg_name.clone()) {
-                    entries.push(entity::TranslationEntry {
-                        package: pkg_name.clone(),
-                        description_md5: package.metadata.control.description_md5(),
-                        description: package.metadata.control.description.clone(),
-                    });
-                }
-            }
-        }
-
-        // Sort entries by package name for consistent output
-        entries.sort_by(|a, b| a.package.cmp(&b.package));
-
-        // Build the translation file content
-        let content = entries
-            .into_iter()
-            .map(|entry| entry.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        // Compute hashes
-        let plain_md5 = hex::encode(md5::Md5::digest(content.as_bytes()));
-        let plain_sha256 = hex::encode(sha2::Sha256::digest(content.as_bytes()));
-        let plain_size = content.len() as u64;
-
-        // Compress and compute compressed hashes
-        let mut gz_encoder = GzEncoder::new(Vec::new(), Compression::default());
-        gz_encoder.write_all(content.as_bytes())?;
-        let compressed = gz_encoder.finish()?;
-
-        let compressed_md5 = hex::encode(md5::Md5::digest(&compressed));
-        let compressed_sha256 = hex::encode(sha2::Sha256::digest(&compressed));
-        let compressed_size = compressed.len() as u64;
-
-        Ok(entity::TranslationMetadata {
-            plain_md5,
-            plain_sha256,
-            plain_size,
-            compressed_md5,
-            compressed_sha256,
-            compressed_size,
         })
     }
 }
@@ -2271,6 +2191,117 @@ SHA256:
             None,
             "Translation not listed in Release when there are no architectures"
         );
+    }
+
+    #[tokio::test]
+    async fn should_serve_translation_matching_release_whatever_the_architecture_and_version_order()
+    {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["testrepo".to_string()],
+        });
+        let package = |name: &str, version: &str, arch: &str, description: &str| Package {
+            metadata: PackageMetadata {
+                control: PackageControl {
+                    package: name.into(),
+                    version: version.into(),
+                    section: None,
+                    priority: "optional".into(),
+                    architecture: arch.into(),
+                    maintainer: "notme".into(),
+                    description: vec![description.into()],
+                    others: Default::default(),
+                },
+                file: FileMetadata {
+                    size: 1,
+                    sha256: "shasha".into(),
+                },
+            },
+            asset: DebAsset {
+                repo_owner: "owner".into(),
+                repo_name: "name".into(),
+                release_id: 1,
+                asset_id: 1,
+                filename: format!("{name}_{version}_{arch}.deb"),
+                url: "http://example.com/foo.deb".into(),
+                size: 1,
+                sha256: None,
+            },
+        };
+        let mut builder = ReleaseMetadataBuilder::new(config.clone());
+        builder.insert(package("tool", "1.0", "amd64", "Amd64 old tool"));
+        builder.insert(package("tool", "2.0", "amd64", "Amd64 new tool"));
+        builder.insert(package("tool", "1.0", "arm64", "Arm64 tool"));
+        builder.insert(package("zeta", "1.0", "amd64", "Zeta tool"));
+        builder.insert(package("zeta", "1.0", "arm64", "Zeta tool"));
+        let built = builder.build::<UniqueClock>().unwrap();
+
+        let mut architectures_reversed = built.clone();
+        architectures_reversed.architectures.reverse();
+        let mut versions_reversed = built.clone();
+        for arch in &mut versions_reversed.architectures {
+            arch.packages.reverse();
+        }
+        let mut both_reversed = architectures_reversed.clone();
+        for arch in &mut both_reversed.architectures {
+            arch.packages.reverse();
+        }
+
+        for (label, variant) in [
+            ("as built", built.clone()),
+            ("architectures reversed", architectures_reversed),
+            ("versions reversed", versions_reversed),
+            ("both reversed", both_reversed),
+        ] {
+            let mut mock_release_store = MockReleaseStore::new();
+            mock_release_store
+                .expect_find_latest_release()
+                .returning(move || {
+                    let variant = variant.clone();
+                    Box::pin(async move { Some(variant) })
+                });
+            let service = AptRepositoryService {
+                config: config.clone(),
+                clock: PhantomData::<UniqueClock>,
+                package_source: MockPackageSource::new(),
+                release_storage: mock_release_store,
+                deb_extractor: MockDebMetadataExtractor::new(),
+                pgp_cipher: MockPGPCipher::new(),
+                release_tracker: MockReleaseTracker::new(),
+                package_store: MockPackageStore::new(),
+            };
+
+            let served = crate::domain::prelude::AptRepositoryReader::translation_file(&service)
+                .await
+                .unwrap();
+
+            assert!(
+                served.contains("Description-en: Amd64 old tool"),
+                "{label}: {served}"
+            );
+            assert!(!served.contains("Amd64 new tool"), "{label}: {served}");
+            assert!(!served.contains("Arm64 tool"), "{label}: {served}");
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(served.as_bytes())),
+                built.translation.plain_sha256,
+                "{label}: plain hash"
+            );
+            assert_eq!(
+                served.len() as u64,
+                built.translation.plain_size,
+                "{label}: plain size"
+            );
+            assert_eq!(
+                hex::encode(sha2::Sha256::digest(gzip(served.as_bytes()).unwrap())),
+                built.translation.compressed_sha256,
+                "{label}: compressed hash"
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,8 @@
-use std::{borrow::Cow, collections::HashMap, fmt::Write};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt::Write,
+};
 
 use md5::Digest;
 
@@ -242,6 +246,56 @@ pub struct TranslationMetadata {
     pub compressed_md5: String,
     pub compressed_sha256: String,
     pub compressed_size: u64,
+}
+
+impl TranslationMetadata {
+    pub fn from_architectures(architectures: &[ArchitectureMetadata]) -> std::io::Result<Self> {
+        let content = translation_content(architectures);
+        let compressed = super::gzip(content.as_bytes())?;
+        Ok(Self {
+            plain_md5: hex::encode(md5::Md5::digest(content.as_bytes())),
+            plain_sha256: hex::encode(sha2::Sha256::digest(content.as_bytes())),
+            plain_size: content.len() as u64,
+            compressed_md5: hex::encode(md5::Md5::digest(&compressed)),
+            compressed_sha256: hex::encode(sha2::Sha256::digest(&compressed)),
+            compressed_size: compressed.len() as u64,
+        })
+    }
+}
+
+/// One entry per package name, sorted by name. When a name has several packages the lowest
+/// (architecture, version) pair, in string order, wins. The pair is unique within a release,
+/// so the content never depends on storage order.
+pub fn translation_content(architectures: &[ArchitectureMetadata]) -> String {
+    let mut winners: BTreeMap<&str, &PackageControl> = BTreeMap::new();
+    for control in architectures
+        .iter()
+        .flat_map(|arch| &arch.packages)
+        .map(|package| &package.metadata.control)
+    {
+        winners
+            .entry(&control.package)
+            .and_modify(|winner| {
+                if (&control.architecture, &control.version)
+                    < (&winner.architecture, &winner.version)
+                {
+                    *winner = control;
+                }
+            })
+            .or_insert(control);
+    }
+    winners
+        .into_values()
+        .map(|control| {
+            TranslationEntry {
+                package: control.package.clone(),
+                description_md5: control.description_md5(),
+                description: control.description.clone(),
+            }
+            .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Entry for a single package in a Translation file.
