@@ -27,7 +27,7 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, container_logs, finish_test, inapt_image, pull_image,
+    acquire_inapt_image, cleanup, container_logs, finish_test, inapt_image, pull_image,
     setup_network, wait_for_exit, wait_for_log,
 };
 
@@ -100,7 +100,7 @@ async fn start_inapt_container(
     };
 
     let config = ContainerCreateBody {
-        image: Some(inapt_image(test_name)),
+        image: Some(inapt_image()),
         hostname: Some(container_name.clone()),
         env: Some(vec!["CONFIG_PATH=/app/config.toml".to_string()]),
         host_config: Some(host_config),
@@ -280,10 +280,11 @@ async fn test_apt_get_update_against_inapt_repository() {
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
 
+    acquire_inapt_image(&docker)
+        .await
+        .expect("Failed to build inapt image");
     // Cleanup runs on any returned error or panic, which is re-raised afterwards
     let result = AssertUnwindSafe(async {
-        // Build the inapt image and pull Debian image
-        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         // Setup network
@@ -340,9 +341,10 @@ async fn test_apt_get_update_with_by_hash() {
     let mut inapt_container_id: Option<String> = None;
     let mut config_dir: Option<TempDir> = None;
 
+    acquire_inapt_image(&docker)
+        .await
+        .expect("Failed to build inapt image");
     let result = AssertUnwindSafe(async {
-        // Build the inapt image and pull Debian image
-        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         // Setup network
@@ -696,8 +698,10 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     let mut config_dir: Option<TempDir> = None;
     let mut keys_dir: Option<TempDir> = None;
 
+    acquire_inapt_image(&docker)
+        .await
+        .expect("Failed to build inapt image");
     let result = AssertUnwindSafe(async {
-        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, DEBIAN_IMAGE).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
@@ -772,8 +776,10 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
     let mut config_dir: Option<TempDir> = None;
     let mut keys_dir: Option<TempDir> = None;
 
+    acquire_inapt_image(&docker)
+        .await
+        .expect("Failed to build inapt image");
     let result = AssertUnwindSafe(async {
-        build_inapt_image(&docker, test_name).await?;
         pull_image(&docker, image).await?;
 
         let net_id = setup_network(&docker, test_name).await?;
