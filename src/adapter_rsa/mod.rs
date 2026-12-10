@@ -23,11 +23,19 @@ fn remove_files(paths: &[&Path], err: anyhow::Error) -> anyhow::Error {
         })
 }
 
-fn write_private_key(mut output: impl Write, path: &Path, content: &[u8]) -> anyhow::Result<()> {
+fn write_key_file<W: Write>(
+    mut output: W,
+    sync: impl FnOnce(&W) -> std::io::Result<()>,
+    path: &Path,
+    what: &str,
+    content: &[u8],
+) -> anyhow::Result<()> {
     let written = output
         .write_all(content)
         .and_then(|()| output.flush())
-        .with_context(|| format!("unable to write RSA private key file {}", path.display()));
+        // Dropping a File ignores close errors; sync_all surfaces write-back errors before the drop.
+        .and_then(|()| sync(&output))
+        .with_context(|| format!("unable to write {what} file {}", path.display()));
     drop(output);
     // A partial key would block the next start.
     written.map_err(|err| remove_files(&[path], err))
@@ -77,9 +85,15 @@ impl Config {
                 self.private_key_path.display()
             )
         })?;
-        write_private_key(output, &self.private_key_path, pem.as_bytes())?;
+        write_key_file(
+            output,
+            std::fs::File::sync_all,
+            &self.private_key_path,
+            "RSA private key",
+            pem.as_bytes(),
+        )?;
 
-        let mut public_file = match std::fs::OpenOptions::new()
+        let public_file = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&public_key_path)
@@ -93,21 +107,14 @@ impl Config {
                 return Err(remove_files(&[&self.private_key_path], err));
             }
         };
-        let written = public_file
-            .write_all(public_pem.as_bytes())
-            .and_then(|()| public_file.flush())
-            .with_context(|| {
-                format!(
-                    "unable to write RSA public key file {}",
-                    public_key_path.display()
-                )
-            });
-        if let Err(err) = written {
-            return Err(remove_files(
-                &[&public_key_path, &self.private_key_path],
-                err,
-            ));
-        }
+        write_key_file(
+            public_file,
+            std::fs::File::sync_all,
+            &public_key_path,
+            "RSA public key",
+            public_pem.as_bytes(),
+        )
+        .map_err(|err| remove_files(&[&self.private_key_path], err))?;
 
         tracing::info!(path = %public_key_path.display(), "generated RSA public key");
 
@@ -232,12 +239,39 @@ mod tests {
             let key_path = dir.path().join("key.pem");
             std::fs::write(&key_path, b"placeholder").unwrap();
 
-            let err = super::write_private_key(FailingWriter { fail_write }, &key_path, b"partial")
-                .unwrap_err();
+            let err = super::write_key_file(
+                FailingWriter { fail_write },
+                |_| Ok(()),
+                &key_path,
+                "RSA private key",
+                b"partial",
+            )
+            .unwrap_err();
 
             assert!(format!("{err:#}").contains(&key_path.display().to_string()));
             assert!(!key_path.exists(), "fail_write={fail_write}");
         }
+    }
+
+    #[test]
+    fn should_remove_key_file_when_sync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("key.pem");
+        std::fs::write(&key_path, b"placeholder").unwrap();
+
+        let err = super::write_key_file(
+            Vec::<u8>::new(),
+            |_| Err(std::io::Error::other("sync failed")),
+            &key_path,
+            "RSA private key",
+            b"key",
+        )
+        .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains(&key_path.display().to_string()));
+        assert!(message.contains("sync failed"));
+        assert!(!key_path.exists());
     }
 
     #[test]
