@@ -34,7 +34,8 @@ async fn start_inapt_container(
     docker: &Docker,
     network_name: &str,
     test_name: &str,
-) -> Result<(String, String, TempDir)> {
+    config_dir: &mut Option<TempDir>,
+) -> Result<(String, String)> {
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let private_key_path = project_root.join("resources/private-key.pem");
     let public_key_path = project_root.join("resources/public-key.pem");
@@ -42,9 +43,13 @@ async fn start_inapt_container(
     let github_token = std::env::var("GITHUB_TOKEN").ok();
     let config_content = e2e_config::create_test_config(3000, github_token.as_deref());
 
-    let temp_dir = tempfile::Builder::new()
-        .prefix("inapt-e2e-config-")
-        .tempdir()?;
+    // Stored in the caller's slot before the container exists, so it is dropped
+    // only after cleanup removes the container.
+    let temp_dir = config_dir.insert(
+        tempfile::Builder::new()
+            .prefix("inapt-e2e-config-")
+            .tempdir()?,
+    );
     let config_path = temp_dir.path().join("config.toml");
     std::fs::write(&config_path, config_content)?;
 
@@ -119,7 +124,7 @@ async fn start_inapt_container(
     // The server logs this once its listener is bound.
     wait_for_log(docker, &container.id, "starting server").await?;
 
-    Ok((container.id, rsa_public_key, temp_dir))
+    Ok((container.id, rsa_public_key))
 }
 
 /// Generate an RSA private key in PKCS#1 PEM format for APK index signing,
@@ -304,9 +309,8 @@ async fn should_update_apk_index_from_inapt_repository() {
         let net_id = setup_network(&docker, test_name).await?;
 
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
-        let (container_id, rsa_public_key, dir) =
-            start_inapt_container(&docker, &net_id, test_name).await?;
-        config_dir = Some(dir);
+        let (container_id, rsa_public_key) =
+            start_inapt_container(&docker, &net_id, test_name, &mut config_dir).await?;
         inapt_container_id = Some(container_id.clone());
 
         println!("Waiting for inapt to sync packages from GitHub...");
