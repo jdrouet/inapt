@@ -24,7 +24,7 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, inapt_image, pull_image, setup_network, wait_for_log,
+    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_log,
 };
 
 const ALPINE_IMAGE: &str = "alpine:3.21";
@@ -333,6 +333,5 @@ async fn should_update_apk_index_from_inapt_repository() {
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
 
-    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    result.and(cleanup_result).expect("E2E APK test failed");
+    finish_test(result, cleanup_result, "E2E APK test failed");
 }

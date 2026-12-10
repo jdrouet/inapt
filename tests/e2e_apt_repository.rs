@@ -27,7 +27,7 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, inapt_image, pull_image, setup_network, wait_for_log,
+    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_log,
 };
 
 const DEBIAN_IMAGE: &str = "debian:bookworm";
@@ -363,8 +363,7 @@ async fn test_apt_get_update_against_inapt_repository() {
     // The container bind-mounts this dir, so remove it only after cleanup
     drop(config_dir);
 
-    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    result.and(cleanup_result).expect("E2E test failed");
+    finish_test(result, cleanup_result, "E2E test failed");
 }
 
 #[tokio::test]
@@ -447,8 +446,7 @@ async fn test_apt_get_update_with_by_hash() {
     let cleanup_result = cleanup(&docker, inapt_container_id.as_deref(), test_name).await;
     drop(config_dir);
 
-    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    result.and(cleanup_result).expect("E2E by-hash test failed");
+    finish_test(result, cleanup_result, "E2E by-hash test failed");
 }
 
 /// Run a test that verifies by-hash is advertised in the Release file
@@ -835,10 +833,7 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
     drop(config_dir);
     drop(keys_dir);
 
-    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    result
-        .and(cleanup_result)
-        .expect("E2E fresh-install test failed");
+    finish_test(result, cleanup_result, "E2E fresh-install test failed");
 }
 
 /// Reads a single file out of a container; Docker returns it wrapped in a tar archive.
@@ -922,10 +917,7 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
     drop(config_dir);
     drop(keys_dir);
 
-    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    result
-        .and(cleanup_result)
-        .expect("E2E generated-key test failed");
+    finish_test(result, cleanup_result, "E2E generated-key test failed");
 }
 
 #[tokio::test]
