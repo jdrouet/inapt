@@ -319,10 +319,25 @@ pub async fn wait_for_exit(docker: &Docker, container_id: &str) -> Result<Option
     };
     match tokio::time::timeout(CLIENT_EXIT_TIMEOUT, wait).await {
         Ok(exit_code) => Ok(exit_code),
-        Err(_) => bail!(
-            "client container timed out after {}s without exiting",
-            CLIENT_EXIT_TIMEOUT.as_secs()
-        ),
+        Err(_) => {
+            let mut logs = String::new();
+            let mut stream = docker.logs(
+                container_id,
+                Some(LogsOptions {
+                    stdout: true,
+                    stderr: true,
+                    ..Default::default()
+                }),
+            );
+            while let Some(Ok(output)) = stream.next().await {
+                logs.push_str(&output.to_string());
+            }
+            bail!(
+                "client container timed out after {}s without exiting; client logs:\n{}",
+                CLIENT_EXIT_TIMEOUT.as_secs(),
+                logs
+            )
+        }
     }
 }
 
