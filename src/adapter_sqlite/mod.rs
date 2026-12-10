@@ -12,7 +12,6 @@ use crate::domain::entity::{
     PackageControl, PackageMetadata, ReleaseMetadata, TranslationEntry, TranslationMetadata,
 };
 
-// SQL query constants
 const SQL_SELECT_LATEST_RELEASE_METADATA: &str = r#"
     SELECT id, origin, label, suite, version, codename, date, components, description
     FROM release_metadata
@@ -98,7 +97,6 @@ const SQL_SELECT_ALL_APK_ASSETS: &str = r#"
     FROM apk_assets
 "#;
 
-// Wrapper type for implementing FromRow on external types
 struct SqliteWrapper<T>(T);
 
 impl<T> SqliteWrapper<T> {
@@ -107,7 +105,6 @@ impl<T> SqliteWrapper<T> {
     }
 }
 
-/// Row data for release_metadata table
 struct ReleaseMetadataRow {
     id: i64,
     origin: String,
@@ -136,7 +133,6 @@ impl<'r> FromRow<'r, SqliteRow> for SqliteWrapper<ReleaseMetadataRow> {
     }
 }
 
-/// Row data for architecture_metadata table (without packages)
 struct ArchitectureMetadataRow {
     name: String,
     plain_md5: String,
@@ -272,7 +268,6 @@ impl SqliteStorage {
     pub async fn new(path: impl AsRef<std::path::Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
 
-        // Ensure parent directory exists
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -286,10 +281,8 @@ impl SqliteStorage {
             .connect_with(options)
             .await?;
 
-        // Run migrations
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        // Load cached release metadata from database
         let cached_release = Self::load_latest_release_from_db(&pool).await?;
 
         Ok(Self {
@@ -298,7 +291,6 @@ impl SqliteStorage {
         })
     }
 
-    /// Fetch the latest release metadata row from the database
     #[tracing::instrument(
         skip(pool),
         fields(
@@ -320,7 +312,6 @@ impl SqliteStorage {
         Ok(result.map(|w| w.into_inner()))
     }
 
-    /// Fetch architecture metadata rows for a given release
     #[tracing::instrument(
         skip(pool),
         fields(
@@ -343,7 +334,6 @@ impl SqliteStorage {
         Ok(rows.into_iter().map(|w| w.into_inner()).collect())
     }
 
-    /// Fetch packages for the given architectures
     #[tracing::instrument(
         skip(pool, arch_names),
         fields(
@@ -393,23 +383,19 @@ impl SqliteStorage {
         Ok(map)
     }
 
-    /// Load the latest release metadata from the database
     async fn load_latest_release_from_db(
         pool: &SqlitePool,
     ) -> anyhow::Result<Option<ReleaseMetadata>> {
-        // Get the latest release_metadata row
         let Some(release_row) = Self::fetch_latest_release_metadata_row(pool).await? else {
             return Ok(None);
         };
 
-        // Get architecture metadata for this release
         let arch_rows = Self::fetch_architecture_metadata_rows(pool, release_row.id).await?;
 
-        // Load all packages for all architectures in a single query
+        // One query for all architectures, not one per architecture.
         let arch_names: Vec<&str> = arch_rows.iter().map(|r| r.name.as_str()).collect();
         let packages_by_arch = Self::fetch_packages_by_architectures(pool, &arch_names).await?;
 
-        // Build architectures with their packages
         let architectures: Vec<ArchitectureMetadata> = arch_rows
             .into_iter()
             .map(|row| {
@@ -422,7 +408,6 @@ impl SqliteStorage {
             .map_err(|err| anyhow::anyhow!("invalid date format in database: {err}"))?
             .with_timezone(&Utc);
 
-        // Compute translation metadata from architectures
         let translation = Self::compute_translation_metadata(&architectures);
 
         Ok(Some(ReleaseMetadata {
@@ -439,7 +424,6 @@ impl SqliteStorage {
         }))
     }
 
-    /// Insert release metadata row into the database
     #[tracing::instrument(
         skip(conn, entry, now),
         fields(
@@ -472,7 +456,6 @@ impl SqliteStorage {
         Ok(result.last_insert_rowid())
     }
 
-    /// Insert architecture metadata rows into the database
     #[tracing::instrument(
         skip(conn, architectures),
         fields(
@@ -525,7 +508,6 @@ impl SqliteStorage {
         Ok(release_id)
     }
 
-    /// Compute translation metadata from architectures.
     fn compute_translation_metadata(architectures: &[ArchitectureMetadata]) -> TranslationMetadata {
         use flate2::write::GzEncoder;
         // md-5 and sha2 are on different digest versions, so each Digest trait
@@ -534,7 +516,7 @@ impl SqliteStorage {
         use std::collections::HashSet;
         use std::io::Write;
 
-        // Collect unique packages by name (deduplicate across architectures)
+        // Entries are per package name, not per architecture.
         let mut seen_packages: HashSet<String> = HashSet::new();
         let mut entries = Vec::new();
 
@@ -551,22 +533,19 @@ impl SqliteStorage {
             }
         }
 
-        // Sort entries by package name for consistent output
+        // Sorted so the content, and the hashes derived from it, are deterministic.
         entries.sort_by(|a, b| a.package.cmp(&b.package));
 
-        // Build the translation file content
         let content = entries
             .into_iter()
             .map(|entry| entry.to_string())
             .collect::<Vec<_>>()
             .join("\n");
 
-        // Compute hashes
         let plain_md5 = hex::encode(md5::Md5::digest(content.as_bytes()));
         let plain_sha256 = hex::encode(sha2::Sha256::digest(content.as_bytes()));
         let plain_size = content.len() as u64;
 
-        // Compress and compute compressed hashes
         let mut gz_encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
         let _ = gz_encoder.write_all(content.as_bytes());
         let compressed = gz_encoder.finish().unwrap_or_default();
@@ -616,7 +595,6 @@ impl crate::domain::prelude::ReleaseTracker for SqliteStorage {
             return Ok(std::collections::HashSet::new());
         }
 
-        // Build a query with OR conditions for each release
         let mut query_builder = sqlx::QueryBuilder::new(SQL_SELECT_SCANNED_RELEASES_BATCH);
         query_builder.push_bind(kind.as_str());
         query_builder.push(" AND (");
@@ -962,14 +940,12 @@ mod tests {
             },
         ];
 
-        // Releases should not be scanned initially
         let scanned = storage
             .filter_scanned_releases(crate::domain::prelude::ReleaseKind::Deb, &releases)
             .await
             .unwrap();
         assert!(scanned.is_empty());
 
-        // Mark release 123 as scanned
         storage
             .mark_releases_scanned(
                 crate::domain::prelude::ReleaseKind::Deb,
@@ -978,7 +954,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Release 123 should now be scanned, 456 should not
         let scanned = storage
             .filter_scanned_releases(crate::domain::prelude::ReleaseKind::Deb, &releases)
             .await
@@ -987,7 +962,6 @@ mod tests {
         assert!(scanned.contains(&123));
         assert!(!scanned.contains(&456));
 
-        // Mark release 456 as scanned too
         storage
             .mark_releases_scanned(
                 crate::domain::prelude::ReleaseKind::Deb,
@@ -996,7 +970,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Both should now be scanned
         let scanned = storage
             .filter_scanned_releases(crate::domain::prelude::ReleaseKind::Deb, &releases)
             .await
@@ -1062,10 +1035,8 @@ mod tests {
 
         let package = create_test_package(100, 1);
 
-        // Insert package
         storage.insert_packages(&[package]).await.unwrap();
 
-        // Find by asset_id
         let found = storage.find_package_by_asset_id(100).await;
         assert!(found.is_some());
         let found = found.unwrap();
@@ -1073,7 +1044,6 @@ mod tests {
         assert_eq!(found.metadata.control.version, "1.0.0");
         assert_eq!(found.asset.asset_id, 100);
 
-        // Not found for different asset_id
         let not_found = storage.find_package_by_asset_id(999).await;
         assert!(not_found.is_none());
     }
@@ -1104,7 +1074,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Insert multiple packages in batch
         let package1 = create_test_package(100, 1);
         let package2 = create_test_package(101, 1);
         let package3 = create_test_package(102, 2);
@@ -1114,7 +1083,6 @@ mod tests {
             .await
             .unwrap();
 
-        // List all
         let packages = storage.list_all_packages().await.unwrap();
         assert_eq!(packages.len(), 3);
     }
@@ -1124,15 +1092,12 @@ mod tests {
         let temp_dir = temp_file::empty();
         let db_path = temp_dir.path().with_extension("db");
 
-        // Create storage and insert release metadata
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
 
-            // Initially empty
             let release = storage.find_latest_release().await;
             assert!(release.is_none());
 
-            // Insert release metadata with architectures
             let metadata = ReleaseMetadata {
                 origin: "Test".into(),
                 label: "TestLabel".into(),
@@ -1158,7 +1123,6 @@ mod tests {
             };
             storage.insert_release(metadata).await.unwrap();
 
-            // Should be cached
             let found = storage.find_latest_release().await;
             assert!(found.is_some());
             assert_eq!(found.as_ref().unwrap().origin, "Test");
@@ -1168,7 +1132,6 @@ mod tests {
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
 
-            // Should have loaded from database
             let found = storage.find_latest_release().await;
             assert!(found.is_some());
             let found = found.unwrap();
@@ -1180,7 +1143,6 @@ mod tests {
             assert_eq!(found.components, vec!["main".to_string()]);
             assert_eq!(found.description, "Test repo");
 
-            // Check architecture metadata was persisted
             assert_eq!(found.architectures.len(), 1);
             let arch = &found.architectures[0];
             assert_eq!(arch.name, "amd64");
@@ -1197,7 +1159,6 @@ mod tests {
     async fn should_return_latest_release_when_multiple_inserted() {
         let storage = create_test_storage().await;
 
-        // Insert first release
         let metadata1 = ReleaseMetadata {
             origin: "First".into(),
             label: "First".into(),
@@ -1212,7 +1173,6 @@ mod tests {
         };
         storage.insert_release(metadata1).await.unwrap();
 
-        // Insert second release
         let metadata2 = ReleaseMetadata {
             origin: "Second".into(),
             label: "Second".into(),
@@ -1227,7 +1187,6 @@ mod tests {
         };
         storage.insert_release(metadata2).await.unwrap();
 
-        // find_latest_release should return the most recent one
         let found = storage.find_latest_release().await;
         assert!(found.is_some());
         assert_eq!(found.unwrap().origin, "Second");
@@ -1392,7 +1351,6 @@ mod tests {
 
         storage.insert_apk_packages(&[package]).await.unwrap();
 
-        // Find by asset_id
         let found = storage.find_apk_package_by_asset_id(200).await.unwrap();
         assert!(found.is_some());
         let found = found.unwrap();
@@ -1422,7 +1380,6 @@ mod tests {
         assert_eq!(found.asset.size, 2048);
         assert_eq!(found.asset.sha256, Some("sha256hash".to_string()));
 
-        // Not found for different asset_id
         let not_found = storage.find_apk_package_by_asset_id(999).await.unwrap();
         assert!(not_found.is_none());
     }
@@ -1563,7 +1520,6 @@ mod tests {
         package_v2.metadata.version = "2.0.0-r0".to_string();
         storage.insert_apk_packages(&[package_v2]).await.unwrap();
 
-        // Should have only 1 package (replaced)
         let packages = storage.list_all_apk_packages().await.unwrap();
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].metadata.version, "2.0.0-r0");
