@@ -239,9 +239,14 @@ Use conventional commits:
 - `feat:` New features
 - `fix:` Bug fixes
 - `docs:` Documentation changes
-- `test:` Test additions or fixes
+- `style:` Formatting changes that do not affect the meaning of the code
 - `refactor:` Code refactoring
+- `perf:` Performance improvements
+- `test:` Test additions or fixes
+- `build:` Build system or dependency changes
+- `ci:` CI configuration and workflow changes
 - `chore:` Maintenance tasks
+- `revert:` Reverts of a previous commit
 
 ### Pull Request Title
 
