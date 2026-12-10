@@ -13,7 +13,6 @@ use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
     CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
-    WaitContainerOptions,
 };
 use futures::{FutureExt, StreamExt};
 use std::panic::AssertUnwindSafe;
@@ -24,7 +23,8 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_log,
+    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_exit,
+    wait_for_log,
 };
 
 const ALPINE_IMAGE: &str = "alpine:3.21";
@@ -232,24 +232,7 @@ echo "=== APK client test completed ==="
         .await
         .context("Failed to start APK client container")?;
 
-    let mut wait_stream = docker.wait_container(
-        &container.id,
-        Some(WaitContainerOptions {
-            condition: "not-running".to_string(),
-        }),
-    );
-
-    let mut exit_code = 0i64;
-    while let Some(result) = wait_stream.next().await {
-        match result {
-            Ok(response) => {
-                exit_code = response.status_code;
-            }
-            Err(err) => {
-                eprintln!("Wait error: {}", err);
-            }
-        }
-    }
+    let exit_code = wait_for_exit(docker, &container.id).await?.unwrap_or(0);
 
     let log_options = LogsOptions {
         stdout: true,

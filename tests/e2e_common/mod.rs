@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use bollard::models::NetworkCreateRequest;
 use bollard::query_parameters::{
     BuildImageOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions,
+    WaitContainerOptions,
 };
 use bollard::{Docker, body_full};
 use bytes::Bytes;
@@ -273,6 +274,39 @@ pub async fn cleanup(
             status_code: 404, ..
         }) => Ok(()),
         Err(err) => Err(err).context("Failed to remove inapt image"),
+    }
+}
+
+/// Bounds only the client run, which normally takes seconds; leaves wide margin for a loaded host.
+const CLIENT_EXIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Waits for the client container to stop. Returns its exit code, or `None` if Docker never reported one.
+pub async fn wait_for_exit(docker: &Docker, container_id: &str) -> Result<Option<i64>> {
+    let mut stream = docker.wait_container(
+        container_id,
+        Some(WaitContainerOptions {
+            condition: "not-running".to_string(),
+        }),
+    );
+    let wait = async {
+        let mut exit_code = None;
+        while let Some(result) = stream.next().await {
+            match result {
+                Ok(response) => exit_code = Some(response.status_code),
+                Err(bollard::errors::Error::DockerContainerWaitError { code, .. }) => {
+                    exit_code = Some(code);
+                }
+                Err(e) => eprintln!("Wait error: {}", e),
+            }
+        }
+        exit_code
+    };
+    match tokio::time::timeout(CLIENT_EXIT_TIMEOUT, wait).await {
+        Ok(exit_code) => Ok(exit_code),
+        Err(_) => bail!(
+            "client container timed out after {}s without exiting",
+            CLIENT_EXIT_TIMEOUT.as_secs()
+        ),
     }
 }
 
