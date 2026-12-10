@@ -480,80 +480,37 @@ if [ -z "$PACKAGES_LINE" ]; then
     echo "FAILURE: Release lists no SHA256 entry for main/binary-*/Packages"
     exit 1
 fi
-PACKAGES_HASH=$(echo "$PACKAGES_LINE" | awk '{{print $1}}')
 ARCH=$(echo "$PACKAGES_LINE" | sed 's/.*binary-\([^/]*\)\/Packages$/\1/')
-echo "Found Packages hash: $PACKAGES_HASH for architecture: $ARCH"
-PACKAGES_URL="http://{}:3000/dists/stable/main/binary-$ARCH/by-hash/SHA256/$PACKAGES_HASH"
-if ! curl -sSf --max-time 30 -o /tmp/packages "$PACKAGES_URL"; then
-    echo "FAILURE: fetching $PACKAGES_URL failed"
-    exit 1
-fi
-PACKAGES_ACTUAL=$(sha256sum /tmp/packages | awk '{{print $1}}')
-if [ "$PACKAGES_ACTUAL" != "$PACKAGES_HASH" ]; then
-    echo "FAILURE: Packages by-hash body hashes to $PACKAGES_ACTUAL, Release lists $PACKAGES_HASH"
-    exit 1
-fi
-echo "SUCCESS: Packages by-hash endpoint returned matching content!"
+echo "Found architecture: $ARCH"
 
-PACKAGES_GZ_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/binary-$ARCH/Packages\.gz$" | head -1 | awk '{{print $1}}')
-if [ -z "$PACKAGES_GZ_HASH" ]; then
-    echo "FAILURE: Release lists no SHA256 entry for main/binary-$ARCH/Packages.gz"
-    exit 1
-fi
-echo "Found Packages.gz hash: $PACKAGES_GZ_HASH"
-PACKAGES_GZ_URL="http://{}:3000/dists/stable/main/binary-$ARCH/by-hash/SHA256/$PACKAGES_GZ_HASH"
-if ! curl -sSf --max-time 30 -o /tmp/packages.gz "$PACKAGES_GZ_URL"; then
-    echo "FAILURE: fetching $PACKAGES_GZ_URL failed"
-    exit 1
-fi
-PACKAGES_GZ_ACTUAL=$(sha256sum /tmp/packages.gz | awk '{{print $1}}')
-if [ "$PACKAGES_GZ_ACTUAL" != "$PACKAGES_GZ_HASH" ]; then
-    echo "FAILURE: Packages.gz by-hash body hashes to $PACKAGES_GZ_ACTUAL, Release lists $PACKAGES_GZ_HASH"
-    exit 1
-fi
-echo "SUCCESS: Packages.gz by-hash endpoint returned matching content!"
+check_by_hash() {{
+    local path=$1 name=${{1##*/}} hash url actual
+    hash=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | awk -v p="$path" '$3 == p {{print $1; exit}}')
+    if [ -z "$hash" ]; then
+        echo "FAILURE: Release lists no SHA256 entry for $path"
+        exit 1
+    fi
+    echo "Found $name hash: $hash"
+    url="http://{}:3000/dists/stable/${{path%/*}}/by-hash/SHA256/$hash"
+    if ! curl -sSf --max-time 30 -o /tmp/by-hash-body "$url"; then
+        echo "FAILURE: fetching $url failed"
+        exit 1
+    fi
+    actual=$(sha256sum /tmp/by-hash-body | awk '{{print $1}}')
+    if [ "$actual" != "$hash" ]; then
+        echo "FAILURE: $name by-hash body hashes to $actual, Release lists $hash"
+        exit 1
+    fi
+    echo "SUCCESS: $name by-hash endpoint returned matching content!"
+}}
 
-TRANSLATION_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en$" | head -1 | awk '{{print $1}}')
-if [ -z "$TRANSLATION_HASH" ]; then
-    echo "FAILURE: Release lists no SHA256 entry for main/i18n/Translation-en"
-    exit 1
-fi
-echo "Found Translation-en hash: $TRANSLATION_HASH"
-TRANSLATION_URL="http://{}:3000/dists/stable/main/i18n/by-hash/SHA256/$TRANSLATION_HASH"
-if ! curl -sSf --max-time 30 -o /tmp/translation-en "$TRANSLATION_URL"; then
-    echo "FAILURE: fetching $TRANSLATION_URL failed"
-    exit 1
-fi
-ACTUAL_HASH=$(sha256sum /tmp/translation-en | awk '{{print $1}}')
-if [ "$ACTUAL_HASH" != "$TRANSLATION_HASH" ]; then
-    echo "FAILURE: Translation-en by-hash body hashes to $ACTUAL_HASH, Release lists $TRANSLATION_HASH"
-    exit 1
-fi
-echo "SUCCESS: Translation-en by-hash endpoint returned matching content!"
-
-GZ_HASH=$(echo "$RELEASE_CONTENT" | sed -n '/^SHA256:/,/^[^ ]/p' | grep " main/i18n/Translation-en\.gz$" | head -1 | awk '{{print $1}}')
-if [ -z "$GZ_HASH" ]; then
-    echo "FAILURE: Release lists no SHA256 entry for main/i18n/Translation-en.gz"
-    exit 1
-fi
-echo "Found Translation-en.gz hash: $GZ_HASH"
-GZ_URL="http://{}:3000/dists/stable/main/i18n/by-hash/SHA256/$GZ_HASH"
-if ! curl -sSf --max-time 30 -o /tmp/translation-en.gz "$GZ_URL"; then
-    echo "FAILURE: fetching $GZ_URL failed"
-    exit 1
-fi
-GZ_ACTUAL=$(sha256sum /tmp/translation-en.gz | awk '{{print $1}}')
-if [ "$GZ_ACTUAL" != "$GZ_HASH" ]; then
-    echo "FAILURE: Translation-en.gz by-hash body hashes to $GZ_ACTUAL, Release lists $GZ_HASH"
-    exit 1
-fi
-echo "SUCCESS: Translation-en.gz by-hash endpoint returned matching content!"
+check_by_hash "main/binary-$ARCH/Packages"
+check_by_hash "main/binary-$ARCH/Packages.gz"
+check_by_hash main/i18n/Translation-en
+check_by_hash main/i18n/Translation-en.gz
 
 echo "=== By-hash verification test completed ==="
 "#,
-        inapt_hostname,
-        inapt_hostname,
-        inapt_hostname,
         inapt_hostname,
         inapt_hostname,
         inapt_hostname,
