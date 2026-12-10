@@ -21,7 +21,7 @@ where
     }
 }
 
-// The /dists/stable/Release.gpg endpoint serves a detached GPG signature for the Release file.
+// The /dists/{suite}/Release.gpg endpoint serves a detached GPG signature for the Release file.
 // APT clients use this signature to verify the integrity and authenticity of the Release file by fetching it separately.
 //
 // ## Purpose

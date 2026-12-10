@@ -1,6 +1,6 @@
 # HTTP API reference
 
-inapt serves an APT repository and an APK repository over HTTP. Every route uses the `GET` method. axum also answers `HEAD` on `GET` routes, with the body removed. The server serves one APT suite, `stable`: the suite is part of each `/dists/stable/...` path, and no other suite name is routed (tracked in [#166](https://github.com/jdrouet/inapt/issues/166)).
+inapt serves an APT repository and an APK repository over HTTP. Every route uses the `GET` method. axum also answers `HEAD` on `GET` routes, with the body removed. The server serves the APT index under `/dists/{suite}/...` and, with the same content, under `/dists/{codename}/...`. `{suite}` and `{codename}` come from the `suite` and `codename` keys of the `core` configuration section (defaults `stable` and `cucumber`). When both are equal, the index is served once under that name.
 
 Error responses carry a short plain-text body, `Content-Type: text/plain; charset=utf-8`, unless a route says otherwise. axum also returns `405 Method Not Allowed` (empty body, `Allow: GET,HEAD`) for a method other than GET or HEAD on a registered path, and `400 Bad Request` with a plain-text message when a path parameter does not decode to valid UTF-8.
 
@@ -9,14 +9,14 @@ Error responses carry a short plain-text body, `Content-Type: text/plain; charse
 | Method | Path | Purpose | Success |
 | --- | --- | --- | --- |
 | GET | `/health` | Liveness and database check | 200 |
-| GET | `/dists/stable/Release` | APT release metadata | 200 |
-| GET | `/dists/stable/InRelease` | Release metadata, PGP cleartext-signed | 200 |
-| GET | `/dists/stable/Release.gpg` | Detached PGP signature of `Release` | 200 |
-| GET | `/dists/stable/main/binary-{arch}/Packages` | Packages index for an architecture | 200 |
-| GET | `/dists/stable/main/binary-{arch}/Packages.gz` | Gzip-compressed Packages index | 200 |
-| GET | `/dists/stable/main/binary-{arch}/by-hash/SHA256/{hash}` | Packages index selected by SHA256 | 200 |
-| GET | `/dists/stable/main/i18n/by-hash/SHA256/{hash}` | `Translation-en` selected by SHA256 | 200 |
-| GET | `/dists/stable/main/i18n/{filename}` | Translation files | 200 |
+| GET | `/dists/{suite}/Release` | APT release metadata | 200 |
+| GET | `/dists/{suite}/InRelease` | Release metadata, PGP cleartext-signed | 200 |
+| GET | `/dists/{suite}/Release.gpg` | Detached PGP signature of `Release` | 200 |
+| GET | `/dists/{suite}/main/binary-{arch}/Packages` | Packages index for an architecture | 200 |
+| GET | `/dists/{suite}/main/binary-{arch}/Packages.gz` | Gzip-compressed Packages index | 200 |
+| GET | `/dists/{suite}/main/binary-{arch}/by-hash/SHA256/{hash}` | Packages index selected by SHA256 | 200 |
+| GET | `/dists/{suite}/main/i18n/by-hash/SHA256/{hash}` | `Translation-en` selected by SHA256 | 200 |
+| GET | `/dists/{suite}/main/i18n/{filename}` | Translation files | 200 |
 | GET | `/pool/main/{p}/{pkg}/{file}` | `.deb` download | 302 redirect |
 | GET | `/{arch}/APKINDEX.tar.gz` | Signed APK index for an architecture | 200 |
 | GET | `/{arch}/{filename}` | `.apk` download | 302 redirect |
@@ -34,9 +34,9 @@ Runs `SELECT 1` against the SQLite database.
 
 All APT metadata comes from the latest stored release. The server rebuilds it after each synchronisation with GitHub, unless every configured repository failed and a release already exists. In that case the previous release stays.
 
-### GET /dists/stable/Release
+### GET /dists/{suite}/Release
 
-Returns the release metadata as a Debian control document (`Origin`, `Label`, `Suite`, `Version`, `Codename`, `Components`, `Date`, `Acquire-By-Hash: yes`, `Description`, then `MD5Sum` and `SHA256` sections). The `Origin`, `Label`, `Suite`, `Version`, `Codename` and `Description` values come from configuration, so the `Suite:` field can differ from the `stable` in the path. The checksum sections list `main/binary-{arch}/Packages` and `main/binary-{arch}/Packages.gz` for each architecture, then one repository-wide pair, `main/i18n/Translation-en` and `main/i18n/Translation-en.gz`.
+Returns the release metadata as a Debian control document (`Origin`, `Label`, `Suite`, `Version`, `Codename`, `Components`, `Date`, `Acquire-By-Hash: yes`, `Description`, then `MD5Sum` and `SHA256` sections). The `Origin`, `Label`, `Suite`, `Version`, `Codename` and `Description` values come from configuration, and `Suite:` and `Codename:` carry the two names the index is served under. The checksum sections list `main/binary-{arch}/Packages` and `main/binary-{arch}/Packages.gz` for each architecture, then one repository-wide pair, `main/i18n/Translation-en` and `main/i18n/Translation-en.gz`.
 
 - `200 OK`, `Content-Type: text/plain; charset=utf-8` (axum default for a `String` body).
 - `404 Not Found`, body `release not found`: no release is stored yet.
@@ -44,7 +44,7 @@ Returns the release metadata as a Debian control document (`Origin`, `Label`, `S
 
 Whenever the release is rebuilt and no packages are stored, the server serves an empty release: a fresh install where every repository failed, no repositories configured, or repositories with no `.deb` assets ([#171](https://github.com/jdrouet/inapt/issues/171), [#204](https://github.com/jdrouet/inapt/pull/204)). It lists one architecture, `amd64`, whose `Packages` file is empty, so the checksum entries that apt requires are still present. Until a release is stored, the route returns the 404 above.
 
-### GET /dists/stable/InRelease
+### GET /dists/{suite}/InRelease
 
 Returns the same `Release` document as an OpenPGP cleartext-signed message.
 
@@ -52,7 +52,7 @@ Returns the same `Release` document as an OpenPGP cleartext-signed message.
 - `404 Not Found`, body `release not found`: no release is stored yet.
 - `500 Internal Server Error`: lookup or signing failed. The body is `internal server error`. The error is written to the server log only.
 
-### GET /dists/stable/Release.gpg
+### GET /dists/{suite}/Release.gpg
 
 Returns an ASCII-armored detached signature of the `Release` document.
 
@@ -60,7 +60,7 @@ Returns an ASCII-armored detached signature of the `Release` document.
 - `404 Not Found`, body `release not found`: no release is stored yet.
 - `500 Internal Server Error`: lookup or signing failed. The body is `internal server error`. The error is written to the server log only.
 
-### GET /dists/stable/main/binary-{arch}/Packages
+### GET /dists/{suite}/main/binary-{arch}/Packages
 
 Path parameter: `arch`, an architecture name such as `amd64`. The server does not validate it against the known architectures.
 
@@ -69,7 +69,7 @@ Returns the package stanzas for that architecture, separated by a blank line.
 - `200 OK`, `Content-Type: text/plain; charset=utf-8`. An architecture with no packages, or no stored release, gives an empty body, not a 404.
 - `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
-### GET /dists/stable/main/binary-{arch}/Packages.gz
+### GET /dists/{suite}/main/binary-{arch}/Packages.gz
 
 Path parameter: `arch`, as above.
 
@@ -78,7 +78,7 @@ Returns the `Packages` content gzip-compressed.
 - `200 OK`. No `Content-Type` is set explicitly, so axum uses `application/octet-stream` for the `Vec<u8>` body.
 - `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
 
-### GET /dists/stable/main/binary-{arch}/by-hash/SHA256/{hash}
+### GET /dists/{suite}/main/binary-{arch}/by-hash/SHA256/{hash}
 
 Path parameters:
 
@@ -92,17 +92,17 @@ Returns the plain or the gzip-compressed Packages index, depending on which hash
 - `404 Not Found`, body `hash not found for this architecture`: the hash belongs to a different architecture than `arch`.
 - `500 Internal Server Error`, body `internal server error`: the hash lookup, the packages lookup or the compression failed. The error is written to the server log only.
 
-### GET /dists/stable/main/i18n/by-hash/SHA256/{hash}
+### GET /dists/{suite}/main/i18n/by-hash/SHA256/{hash}
 
 Path parameter: `hash`, the SHA256 listed in `Release` for `main/i18n/Translation-en` (plain) or `main/i18n/Translation-en.gz` (compressed).
 
-The route returns the same response as `/dists/stable/main/i18n/Translation-en` (plain hash) or `/dists/stable/main/i18n/Translation-en.gz` (compressed hash).
+The route returns the same response as `/dists/{suite}/main/i18n/Translation-en` (plain hash) or `/dists/{suite}/main/i18n/Translation-en.gz` (compressed hash).
 
 - `200 OK`, `Content-Type: text/plain` for the plain hash, `application/gzip` for the compressed hash.
 - `404 Not Found`, body `hash not found`: the hash matches neither Translation hash, or no release is stored.
 - `500 Internal Server Error`, body `internal server error`: the hash lookup, the translation lookup or the compression failed. The error is written to the server log only.
 
-### GET /dists/stable/main/i18n/{filename}
+### GET /dists/{suite}/main/i18n/{filename}
 
 Path parameter: `filename`, which must start with `Translation-`. The rest is a language code followed by an optional `.gz`, `.bz2` or `.xz` suffix, for example `Translation-en.gz`.
 
@@ -162,8 +162,8 @@ Redirects the client to the GitHub release asset.
 - `404 Not Found`, body `not found`: `filename` does not end in `.apk` and no stored package matches `arch` and `filename`.
 - `500 Internal Server Error`, body `internal server error`: the lookup failed or the asset URL is not a valid `Location` header value. The error is written to the server log only.
 
-The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/stable` or `/foo/bar` is looked up like an APK download and gets the responses above. It redirects only if a stored package matches both `arch` and `filename`. When no package matches, such a path gets the body `not found` if its second segment does not end in `.apk`, and `package not found` if it does. The `500` applies as well: the lookup failed, or the stored asset URL is not a valid `Location` header value. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it.
+The router registers this pattern for every two-segment path that no other route matches, so an unknown two-segment path such as `/dists/{suite}` or `/foo/bar` is looked up like an APK download and gets the responses above. It redirects only if a stored package matches both `arch` and `filename`. When no package matches, such a path gets the body `not found` if its second segment does not end in `.apk`, and `package not found` if it does. The `500` applies as well: the lookup failed, or the stored asset URL is not a valid `Location` header value. It does not get axum's empty 404. The static route `/{arch}/APKINDEX.tar.gz` takes precedence over it.
 
 ## Unmatched paths
 
-A path that matches no route (a single segment other than `/health`, or three or more segments outside the routes above) returns axum's default `404 Not Found` with an empty body.
+A path that matches no route (a single segment other than `/health`, or three or more segments outside the routes above) returns axum's default `404 Not Found` with an empty body. For example, `/dists/{x}/Release` returns this response when `{x}` is neither the suite nor the codename.
