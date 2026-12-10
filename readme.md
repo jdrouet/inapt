@@ -4,7 +4,7 @@ A minimal repository proxy written in Rust. It serves an APT repository (Debian/
 
 ## Features
 
-- **APT and APK repositories**: One process, one configuration and one database serve both formats from the same GitHub Releases. The APT repository lives under `/dists/stable/` and `/pool/`. The APK repository sits at the URL root, one directory per architecture (`/{arch}/APKINDEX.tar.gz`). Full HTTP API reference: [docs/api.md](docs/api.md)
+- **APT and APK repositories**: One process, one configuration and one database serve both formats from the same GitHub Releases. The APT repository lives under `/dists/{suite}/`, `/dists/{codename}/` (same content) and `/pool/`. The APK repository sits at the URL root, one directory per architecture (`/{arch}/APKINDEX.tar.gz`). Full HTTP API reference: [docs/api.md](docs/api.md)
 
 - **Signing**: APT clients get an InRelease file and a Release.gpg signature, both made with an OpenPGP key. APK clients get an APKINDEX archive signed with a separate RSA key.
 
@@ -126,6 +126,8 @@ echo "deb [trusted=yes] http://localhost:3000 stable main" | \
   sudo tee /etc/apt/sources.list.d/inapt.list
 ```
 
+Use the configured suite or codename in place of `stable` in these `deb` lines.
+
 ### 5. Configure APK (Alpine) client
 
 inapt does not serve the APK public key over HTTP, so you must copy it to each client. On the server, export the public key from the APK signing key in the PEM format that apk reads. If inapt generated the key, copy `resources/rsa-private-key.pem.pub` to the client and skip this command. For a supplied key, run:
@@ -163,9 +165,9 @@ You can leave out the `core`, `github`, `http_server` and `worker` sections to u
 |---------|-----|-------------|---------|
 | `core` | `origin` | Repository origin field | `GitHub releases` |
 | `core` | `label` | Repository label | `Debian` |
-| `core` | `suite` | Distribution suite (e.g., stable) | `stable` |
+| `core` | `suite` | Distribution suite. The index is served at `/dists/{suite}/`. Must be non-empty, use only ASCII letters, digits, `.`, `_`, `+` or `-`, and not be `.` or `..`; an invalid name fails at startup | `stable` |
 | `core` | `version` | Repository version | `0.1.0` |
-| `core` | `codename` | Distribution codename | `cucumber` |
+| `core` | `codename` | Distribution codename. The same index is also served at `/dists/{codename}/`. Same naming rules as `suite` | `cucumber` |
 | `core` | `description` | Repository description | `GitHub releases proxy` |
 | `core` | `repositories` | List of GitHub repos (owner/repo) | `[]` |
 | `github` | `base_url` | GitHub API URL | `https://api.github.com` |
