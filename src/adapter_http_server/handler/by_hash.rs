@@ -75,7 +75,7 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let Some(hash_match) = state
+    let Some(found) = state
         .apt_repository
         .find_translation_by_hash(&params.hash)
         .await
@@ -84,12 +84,12 @@ where
         return Err(ApiError::not_found("hash not found"));
     };
 
-    let name = if hash_match.compressed {
-        "Translation-en.gz"
+    let content_type = if found.compressed {
+        "application/gzip"
     } else {
-        "Translation-en"
+        "text/plain"
     };
-    super::translation::handler(State(state), Path(name.to_string())).await
+    Ok(([(header::CONTENT_TYPE, content_type)], found.body).into_response())
 }
 
 #[cfg(test)]
@@ -97,6 +97,7 @@ mod tests {
     use std::collections::HashMap;
     use std::marker::PhantomData;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
@@ -104,11 +105,15 @@ mod tests {
 
     use crate::adapter_http_server::{HealthCheck, ServerState};
     use crate::adapter_sqlite::SqliteStorage;
-    use crate::domain::entity::{DebAsset, FileMetadata, Package, PackageControl, PackageMetadata};
+    use crate::domain::entity::{
+        ArchitectureMetadata, DebAsset, FileMetadata, Package, PackageControl, PackageMetadata,
+        ReleaseMetadata, TranslationMetadata,
+    };
     use crate::domain::prelude::{
         AptRepositoryWriter, ArchitectureHashMatch, MockApkRepositoryService,
-        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, PGPCipher,
-        PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseTracker,
+        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, MockPackageStore,
+        MockReleaseStore, MockReleaseTracker, PGPCipher, PackageStore, ReleaseIdentifier,
+        ReleaseKind, ReleaseTracker,
     };
     use crate::domain::{AptRepositoryService, Config};
 
@@ -577,5 +582,102 @@ mod tests {
         let addr = serve(&storage).await;
         let reopened_release = assert_empty_release_is_consistent(addr, "after reopen").await;
         assert_eq!(reopened_release, first_release);
+    }
+
+    fn release_with(description: &str) -> ReleaseMetadata {
+        let architectures = vec![ArchitectureMetadata {
+            name: "amd64".to_string(),
+            plain_md5: String::new(),
+            plain_sha256: String::new(),
+            plain_size: 0,
+            compressed_md5: String::new(),
+            compressed_sha256: String::new(),
+            compressed_size: 0,
+            packages: vec![package(1, "tool", "amd64", &[description])],
+        }];
+        ReleaseMetadata {
+            origin: "o".into(),
+            label: "l".into(),
+            suite: "s".into(),
+            version: "v".into(),
+            codename: "c".into(),
+            date: chrono::Utc::now(),
+            translation: TranslationMetadata::from_architectures(&architectures).unwrap(),
+            architectures,
+            components: vec!["main".to_string()],
+            description: "d".into(),
+        }
+    }
+
+    // Returns `first` on the first load and `later` afterwards, counting loads.
+    fn sequenced_store(
+        first: ReleaseMetadata,
+        later: ReleaseMetadata,
+        loads: Arc<AtomicUsize>,
+    ) -> MockReleaseStore {
+        let mut mock = MockReleaseStore::new();
+        mock.expect_find_latest_release().returning(move || {
+            let release = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
+                first.clone()
+            } else {
+                later.clone()
+            };
+            Box::pin(async move { Some(release) })
+        });
+        mock
+    }
+
+    #[tokio::test]
+    async fn should_serve_translation_by_hash_from_matched_release_when_sync_lands_between_loads() {
+        let a = release_with("Alpha tool");
+        let b = release_with("Beta tool");
+        assert_ne!(a.translation.plain_sha256, b.translation.plain_sha256);
+        assert_ne!(
+            a.translation.compressed_sha256,
+            b.translation.compressed_sha256
+        );
+
+        for hash in [
+            a.translation.plain_sha256.clone(),
+            a.translation.compressed_sha256.clone(),
+        ] {
+            let loads = Arc::new(AtomicUsize::new(0));
+            let apt_repository = AptRepositoryService {
+                config: Arc::new(Config {
+                    origin: "o".into(),
+                    label: "l".into(),
+                    suite: "s".into(),
+                    version: "v".into(),
+                    codename: "c".into(),
+                    description: "d".into(),
+                    repositories: vec![],
+                }),
+                clock: PhantomData::<chrono::Utc>,
+                package_source: mock_source(),
+                release_storage: sequenced_store(a.clone(), b.clone(), loads.clone()),
+                deb_extractor: mock_extractor(),
+                pgp_cipher: NoPgp,
+                release_tracker: MockReleaseTracker::new(),
+                package_store: MockPackageStore::new(),
+            };
+
+            let response = super::translation_handler(
+                State(ServerState {
+                    apt_repository,
+                    apk_repository: mock_apk(),
+                    health_checker: MockHealthCheck,
+                }),
+                Path(super::TranslationByHashParams { hash: hash.clone() }),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
+            assert_eq!(loads.load(Ordering::SeqCst), 1);
+        }
     }
 }

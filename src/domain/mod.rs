@@ -456,13 +456,20 @@ where
             return Ok(None);
         }
         let translation = &received.translation;
-        if translation.plain_sha256 == hash {
-            return Ok(Some(prelude::TranslationHashMatch { compressed: false }));
-        }
-        if translation.compressed_sha256 == hash {
-            return Ok(Some(prelude::TranslationHashMatch { compressed: true }));
-        }
-        Ok(None)
+        let compressed = if translation.plain_sha256 == hash {
+            false
+        } else if translation.compressed_sha256 == hash {
+            true
+        } else {
+            return Ok(None);
+        };
+        let content = entity::translation_content(&received.architectures);
+        let body = if compressed {
+            gzip(content.as_bytes()).context("unable to compress translation file")?
+        } else {
+            content.into_bytes()
+        };
+        Ok(Some(prelude::TranslationHashMatch { compressed, body }))
     }
 
     async fn translation_file(&self) -> anyhow::Result<String> {
