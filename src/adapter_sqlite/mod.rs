@@ -9,7 +9,7 @@ use tokio::sync::RwLock;
 
 use crate::domain::entity::{
     ApkAsset, ApkMetadata, ApkPackage, ArchitectureMetadata, DebAsset, FileMetadata, Package,
-    PackageControl, PackageMetadata, ReleaseMetadata, TranslationEntry, TranslationMetadata,
+    PackageControl, PackageMetadata, ReleaseMetadata, TranslationMetadata,
 };
 
 const SQL_SELECT_LATEST_RELEASE_METADATA: &str = r#"
@@ -408,7 +408,7 @@ impl SqliteStorage {
             .map_err(|err| anyhow::anyhow!("invalid date format in database: {err}"))?
             .with_timezone(&Utc);
 
-        let translation = Self::compute_translation_metadata(&architectures);
+        let translation = TranslationMetadata::from_architectures(&architectures)?;
 
         Ok(Some(ReleaseMetadata {
             origin: Cow::Owned(release_row.origin),
@@ -506,62 +506,6 @@ impl SqliteStorage {
         tx.commit().await?;
 
         Ok(release_id)
-    }
-
-    fn compute_translation_metadata(architectures: &[ArchitectureMetadata]) -> TranslationMetadata {
-        use flate2::write::GzEncoder;
-        // md-5 and sha2 are on different digest versions, so each Digest trait
-        // must be imported for its own hasher.
-        use md5::Digest as _;
-        use std::collections::HashSet;
-        use std::io::Write;
-
-        // One entry per package name; the first architecture seen supplies the description.
-        let mut seen_packages: HashSet<String> = HashSet::new();
-        let mut entries = Vec::new();
-
-        for arch in architectures {
-            for package in &arch.packages {
-                let pkg_name = &package.metadata.control.package;
-                if seen_packages.insert(pkg_name.clone()) {
-                    entries.push(TranslationEntry {
-                        package: pkg_name.clone(),
-                        description_md5: package.metadata.control.description_md5(),
-                        description: package.metadata.control.description.clone(),
-                    });
-                }
-            }
-        }
-
-        // Sorted by name, as the served Translation file and the sync-time hashes are.
-        entries.sort_by(|a, b| a.package.cmp(&b.package));
-
-        let content = entries
-            .into_iter()
-            .map(|entry| entry.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        let plain_md5 = hex::encode(md5::Md5::digest(content.as_bytes()));
-        let plain_sha256 = hex::encode(sha2::Sha256::digest(content.as_bytes()));
-        let plain_size = content.len() as u64;
-
-        let mut gz_encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let _ = gz_encoder.write_all(content.as_bytes());
-        let compressed = gz_encoder.finish().unwrap_or_default();
-
-        let compressed_md5 = hex::encode(md5::Md5::digest(&compressed));
-        let compressed_sha256 = hex::encode(sha2::Sha256::digest(&compressed));
-        let compressed_size = compressed.len() as u64;
-
-        TranslationMetadata {
-            plain_md5,
-            plain_sha256,
-            plain_size,
-            compressed_md5,
-            compressed_sha256,
-            compressed_size,
-        }
     }
 }
 
@@ -878,6 +822,7 @@ mod tests {
     use sha2::Digest;
 
     use super::*;
+    use crate::domain::entity::TranslationEntry;
     use crate::domain::prelude::{
         ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
         MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
@@ -1085,6 +1030,80 @@ mod tests {
 
         let packages = storage.list_all_packages().await.unwrap();
         assert_eq!(packages.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn should_reload_translation_metadata_with_lowest_architecture_description() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        let package = |asset_id: u64, arch: &str, description: &str| {
+            let mut package = create_test_package(asset_id, 1);
+            package.metadata.control.package = "tool".to_string();
+            package.metadata.control.architecture = arch.to_string();
+            package.metadata.control.description = vec![description.to_string()];
+            package.asset.filename = format!("tool_1.0.0_{arch}.deb");
+            package
+        };
+        let amd64 = package(1, "amd64", "Amd64 tool");
+        let arm64 = package(2, "arm64", "Arm64 tool");
+        let architecture = |name: &str| ArchitectureMetadata {
+            name: name.to_string(),
+            plain_md5: "md5".to_string(),
+            plain_sha256: "sha".to_string(),
+            plain_size: 1,
+            compressed_md5: "md5".to_string(),
+            compressed_sha256: "sha".to_string(),
+            compressed_size: 1,
+            packages: vec![],
+        };
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .mark_releases_scanned(
+                    ReleaseKind::Deb,
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                )
+                .await
+                .unwrap();
+            storage
+                .insert_packages(&[amd64.clone(), arm64])
+                .await
+                .unwrap();
+            storage
+                .insert_release(ReleaseMetadata {
+                    origin: "Test".into(),
+                    label: "TestLabel".into(),
+                    suite: "stable".into(),
+                    version: "1.0".into(),
+                    codename: "test".into(),
+                    date: Utc::now(),
+                    architectures: vec![architecture("arm64"), architecture("amd64")],
+                    components: vec!["main".to_string()],
+                    description: "Test repo".into(),
+                    translation: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let reloaded = storage.find_latest_release().await.unwrap();
+
+        let expected = TranslationEntry {
+            package: "tool".into(),
+            description_md5: amd64.metadata.control.description_md5(),
+            description: vec!["Amd64 tool".into()],
+        }
+        .to_string();
+        assert_eq!(
+            reloaded.translation.plain_sha256,
+            hex::encode(sha2::Sha256::digest(expected.as_bytes()))
+        );
+        assert_eq!(reloaded.translation.plain_size, expected.len() as u64);
     }
 
     #[tokio::test]
