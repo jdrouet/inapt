@@ -208,6 +208,18 @@ pub async fn setup_network(docker: &Docker, test_name: &str) -> Result<String> {
     Ok(network_name)
 }
 
+/// Ends an e2e test. A cleanup error is printed before a body panic resumes, so the panic does not hide it.
+#[track_caller]
+pub fn finish_test(result: std::thread::Result<Result<()>>, cleanup_result: Result<()>, msg: &str) {
+    let result = result.unwrap_or_else(|panic| {
+        if let Err(err) = &cleanup_result {
+            eprintln!("cleanup also failed: {err:?}");
+        }
+        std::panic::resume_unwind(panic)
+    });
+    result.and(cleanup_result).expect(msg);
+}
+
 /// Cleanup test resources
 pub async fn cleanup(
     docker: &Docker,
