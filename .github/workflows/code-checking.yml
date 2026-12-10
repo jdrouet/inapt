@@ -66,4 +66,3 @@ jobs:
           shellcheck --version
           echo "::add-matcher::.github/actionlint-matcher.json"
           "$RUNNER_TEMP/actionlint" -color
-      - run: echo "${{ matrix.nope }}"
