@@ -12,9 +12,9 @@ use anyhow::{Context, Result, bail};
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, HostConfig};
 use bollard::query_parameters::{
-    CreateContainerOptions, LogsOptions, RemoveContainerOptions, StartContainerOptions,
+    CreateContainerOptions, RemoveContainerOptions, StartContainerOptions,
 };
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use tempfile::TempDir;
 
@@ -23,8 +23,8 @@ mod e2e_common;
 mod e2e_config;
 
 use e2e_common::{
-    build_inapt_image, cleanup, finish_test, inapt_image, pull_image, setup_network, wait_for_exit,
-    wait_for_log,
+    build_inapt_image, cleanup, container_logs, finish_test, inapt_image, pull_image,
+    setup_network, wait_for_exit, wait_for_log,
 };
 
 const ALPINE_IMAGE: &str = "alpine:3.21";
@@ -234,25 +234,7 @@ echo "=== APK client test completed ==="
 
     let exit_code = wait_for_exit(docker, &container.id).await?.unwrap_or(0);
 
-    let log_options = LogsOptions {
-        stdout: true,
-        stderr: true,
-        ..Default::default()
-    };
-
-    let mut logs_stream = docker.logs(&container.id, Some(log_options));
-    let mut logs = String::new();
-
-    while let Some(result) = logs_stream.next().await {
-        match result {
-            Ok(output) => {
-                logs.push_str(&output.to_string());
-            }
-            Err(err) => {
-                eprintln!("Log error: {}", err);
-            }
-        }
-    }
+    let logs = container_logs(docker, &container.id).await;
 
     println!("=== Client container logs ===\n{}", logs);
 
