@@ -31,8 +31,11 @@ use e2e_common::{
     setup_network, wait_for_exit, wait_for_log,
 };
 
-const DEBIAN_IMAGE: &str = "debian:bookworm";
-const DEBIAN_TRIXIE_IMAGE: &str = "debian:trixie";
+// Pinned to the tag's multi-arch index digest; the pin drift workflow opens an issue when the tag moves.
+const DEBIAN_IMAGE: &str =
+    "debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75";
+const DEBIAN_TRIXIE_IMAGE: &str =
+    "debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2";
 
 /// Start the inapt container
 #[expect(
