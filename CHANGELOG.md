@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/jdrouet/inapt/compare/v0.3.8...v0.4.0) - 2026-12-10
+
+### Fixed
+
+- *(apt)* serve a by-hash Packages file from the release it matched ([#390](https://github.com/jdrouet/inapt/pull/390))
+- *(apt)* serve a by-hash Translation from the release it matched ([#388](https://github.com/jdrouet/inapt/pull/388))
+- *(http)* log each failed request once ([#387](https://github.com/jdrouet/inapt/pull/387))
+- *(apt)* [**breaking**] serve the index at the configured suite and codename ([#384](https://github.com/jdrouet/inapt/pull/384))
+- *(apt)* redirect .deb downloads with 302 Found like .apk ([#383](https://github.com/jdrouet/inapt/pull/383))
+
+### Other
+
+- *(e2e)* run apt update against a custom suite and codename ([#393](https://github.com/jdrouet/inapt/pull/393))
+- *(e2e)* build the inapt image once per test binary ([#391](https://github.com/jdrouet/inapt/pull/391))
+- run the APT and APK e2e suites on every pull request ([#379](https://github.com/jdrouet/inapt/pull/379))
+
 ## [0.3.8](https://github.com/jdrouet/inapt/compare/v0.3.7...v0.3.8) - 2026-12-10
 
 ### Added
