@@ -501,6 +501,7 @@ mod tests {
             pgp_cipher: MockPGPCipher::new(),
             release_tracker: tracker,
             package_store: packages,
+            snapshot: Default::default(),
         }
     }
 

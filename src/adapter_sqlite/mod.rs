@@ -1568,6 +1568,7 @@ mod tests {
             pgp_cipher: MockPGPCipher::new(),
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            snapshot: Default::default(),
         }
     }
 
@@ -1639,7 +1640,9 @@ mod tests {
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let plain = assert_packages_match_release(&restart_service(&storage, vec![])).await;
+        let svc = restart_service(&storage, vec![]);
+        svc.rebuild_stored_release().await.unwrap();
+        let plain = assert_packages_match_release(&svc).await;
 
         assert_eq!(plain.matches("Package: alpha\n").count(), 1);
         assert!(plain.contains("SHA256: a-new"));

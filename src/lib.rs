@@ -71,6 +71,7 @@ impl Config {
             pgp_cipher: self.pgp_cipher.build()?,
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            snapshot: Default::default(),
         };
         let apk_repository_service = domain::ApkRepositoryService {
             config: config.clone(),

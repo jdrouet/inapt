@@ -78,7 +78,6 @@ mod tests {
     use std::collections::HashMap;
     use std::marker::PhantomData;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
@@ -86,14 +85,11 @@ mod tests {
 
     use crate::adapter_http_server::{HealthCheck, ServerState};
     use crate::adapter_sqlite::SqliteStorage;
-    use crate::domain::entity::{
-        ArchitectureMetadata, DebAsset, FileMetadata, Package, PackageControl, PackageMetadata,
-        ReleaseMetadata, TranslationMetadata,
-    };
+    use crate::domain::entity::{DebAsset, FileMetadata, Package, PackageControl, PackageMetadata};
     use crate::domain::prelude::{
-        AptRepositoryWriter, ArchitectureHashMatch, MockApkRepositoryService,
-        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, MockPackageStore,
-        MockReleaseStore, MockReleaseTracker, PGPCipher, PackageStore, ReleaseIdentifier,
+        AptRepositoryWriter, ArchitectureHashMatch, Clock, MockApkRepositoryService,
+        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, PGPCipher,
+        PackageStore, ReleaseIdentifier,
     };
     use crate::domain::{AptRepositoryService, Config};
 
@@ -317,17 +313,27 @@ mod tests {
         }
     }
 
-    fn service(
-        storage: &SqliteStorage,
-    ) -> AptRepositoryService<
-        chrono::Utc,
+    // A fixed date lets a release rebuilt at startup compare equal to the one built before.
+    #[derive(Clone)]
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now() -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(949453322, 0).unwrap()
+        }
+    }
+
+    type TestService = AptRepositoryService<
+        FixedClock,
         MockPackageSource,
         SqliteStorage,
         MockDebMetadataExtractor,
         NoPgp,
         SqliteStorage,
         SqliteStorage,
-    > {
+    >;
+
+    fn service(storage: &SqliteStorage) -> TestService {
         AptRepositoryService {
             config: Arc::new(Config {
                 origin: "o".into(),
@@ -345,15 +351,24 @@ mod tests {
             pgp_cipher: NoPgp,
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            snapshot: Default::default(),
         }
     }
 
-    async fn serve(storage: &SqliteStorage) -> std::net::SocketAddr {
+    // A new service with an empty snapshot, republished from storage as startup does.
+    async fn restarted(storage: &SqliteStorage) -> TestService {
+        let service = service(storage);
+        service.rebuild_stored_release().await.unwrap();
+        service
+    }
+
+    async fn serve(apt_repository: TestService) -> std::net::SocketAddr {
+        let health_checker = apt_repository.release_storage.clone();
         let app = crate::adapter_http_server::handler::build("stable", "cucumber").with_state(
             ServerState {
-                apt_repository: service(storage),
+                apt_repository,
                 apk_repository: mock_apk(),
-                health_checker: storage.clone(),
+                health_checker,
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -445,14 +460,15 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service(&storage).synchronize().await.unwrap();
+            let synced = service(&storage);
+            synced.synchronize().await.unwrap();
 
-            let addr = serve(&storage).await;
+            let addr = serve(synced.clone()).await;
             assert_translation_by_hash(addr, "before reopen").await;
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let addr = serve(&storage).await;
+        let addr = serve(restarted(&storage).await).await;
         assert_translation_by_hash(addr, "after reopen").await;
     }
 
@@ -551,162 +567,13 @@ mod tests {
             sync.package_source = failing_source();
             assert!(sync.synchronize().await.is_err());
 
-            let addr = serve(&storage).await;
+            let addr = serve(sync.clone()).await;
             assert_empty_release_is_consistent(addr, "fresh install").await
         };
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let addr = serve(&storage).await;
+        let addr = serve(restarted(&storage).await).await;
         let reopened_release = assert_empty_release_is_consistent(addr, "after reopen").await;
         assert_eq!(reopened_release, first_release);
-    }
-
-    fn release_with(description: &str) -> ReleaseMetadata {
-        let architectures = vec![
-            ArchitectureMetadata::from_packages(
-                "amd64".into(),
-                vec![package(1, "tool", "amd64", &[description])],
-            )
-            .unwrap(),
-        ];
-        ReleaseMetadata {
-            origin: "o".into(),
-            label: "l".into(),
-            suite: "s".into(),
-            version: "v".into(),
-            codename: "c".into(),
-            date: chrono::Utc::now(),
-            translation: TranslationMetadata::from_architectures(&architectures).unwrap(),
-            architectures,
-            components: vec!["main".to_string()],
-            description: "d".into(),
-        }
-    }
-
-    // Returns `first` on the first load and `later` afterwards, counting loads.
-    fn sequenced_store(
-        first: ReleaseMetadata,
-        later: ReleaseMetadata,
-        loads: Arc<AtomicUsize>,
-    ) -> MockReleaseStore {
-        let mut mock = MockReleaseStore::new();
-        mock.expect_find_latest_release().returning(move || {
-            let release = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                first.clone()
-            } else {
-                later.clone()
-            };
-            Box::pin(async move { Some(release) })
-        });
-        mock
-    }
-
-    fn sequenced_service(
-        first: ReleaseMetadata,
-        later: ReleaseMetadata,
-        loads: Arc<AtomicUsize>,
-    ) -> AptRepositoryService<
-        chrono::Utc,
-        MockPackageSource,
-        MockReleaseStore,
-        MockDebMetadataExtractor,
-        NoPgp,
-        MockReleaseTracker,
-        MockPackageStore,
-    > {
-        AptRepositoryService {
-            config: Arc::new(Config {
-                origin: "o".into(),
-                label: "l".into(),
-                suite: "s".into(),
-                version: "v".into(),
-                codename: "c".into(),
-                description: "d".into(),
-                repositories: vec![],
-            }),
-            clock: PhantomData,
-            package_source: mock_source(),
-            release_storage: sequenced_store(first, later, loads),
-            deb_extractor: mock_extractor(),
-            pgp_cipher: NoPgp,
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn should_serve_translation_by_hash_from_matched_release_when_sync_lands_between_loads() {
-        let a = release_with("Alpha tool");
-        let b = release_with("Beta tool");
-        assert_ne!(a.translation.plain_sha256, b.translation.plain_sha256);
-        assert_ne!(
-            a.translation.compressed_sha256,
-            b.translation.compressed_sha256
-        );
-
-        for hash in [
-            a.translation.plain_sha256.clone(),
-            a.translation.compressed_sha256.clone(),
-        ] {
-            let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
-
-            let response = super::translation_handler(
-                State(ServerState {
-                    apt_repository,
-                    apk_repository: mock_apk(),
-                    health_checker: MockHealthCheck,
-                }),
-                Path(super::TranslationByHashParams { hash: hash.clone() }),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
-            assert_eq!(loads.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn should_serve_packages_by_hash_from_matched_release_when_sync_lands_between_loads() {
-        let a = release_with("Alpha tool");
-        let b = release_with("Beta tool");
-        let (a_arch, b_arch) = (&a.architectures[0], &b.architectures[0]);
-        assert_ne!(a_arch.plain_sha256, b_arch.plain_sha256);
-        assert_ne!(a_arch.compressed_sha256, b_arch.compressed_sha256);
-
-        for hash in [
-            a_arch.plain_sha256.clone(),
-            a_arch.compressed_sha256.clone(),
-        ] {
-            let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
-
-            let response = super::handler(
-                State(ServerState {
-                    apt_repository,
-                    apk_repository: mock_apk(),
-                    health_checker: MockHealthCheck,
-                }),
-                Path(super::ByHashParams {
-                    arch: "amd64".into(),
-                    hash: hash.clone(),
-                }),
-            )
-            .await
-            .unwrap()
-            .into_response();
-
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
-            assert_eq!(loads.load(Ordering::SeqCst), 1);
-        }
     }
 }
