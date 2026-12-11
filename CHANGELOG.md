@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/jdrouet/inapt/compare/v0.4.1...v0.4.2) - 2026-12-11
+
+### Fixed
+
+- list architectures in a stable order in Release ([#423](https://github.com/jdrouet/inapt/pull/423))
+- flush tracing when startup fails ([#420](https://github.com/jdrouet/inapt/pull/420))
+- serve package lists exactly as Release describes them ([#416](https://github.com/jdrouet/inapt/pull/416))
+- rebuild the stored release at startup ([#413](https://github.com/jdrouet/inapt/pull/413))
+- *(sync)* mark a release scanned only together with its packages ([#410](https://github.com/jdrouet/inapt/pull/410))
+
+### Other
+
+- check for a stored Release without rebuilding it ([#424](https://github.com/jdrouet/inapt/pull/424))
+- check that startup rebuilds the stored Release ([#421](https://github.com/jdrouet/inapt/pull/421))
+- sign the Release once when it is published ([#419](https://github.com/jdrouet/inapt/pull/419))
+
 ## [0.4.1](https://github.com/jdrouet/inapt/compare/v0.4.0...v0.4.1) - 2026-12-11
 
 ### Fixed
