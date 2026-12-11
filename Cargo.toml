@@ -79,7 +79,7 @@ mockall = "0.15"
 similar-asserts = "2.0"
 tempfile = "3"
 tokio = { version = "1.48", features = ["test-util"] }
-walkdir = "2"
+walkdir = "3"
 
 [lints.clippy]
 allow_attributes = "warn"
