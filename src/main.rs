@@ -14,7 +14,8 @@ async fn main() -> anyhow::Result<()> {
     let app = match started {
         Ok(app) => app,
         Err(err) => {
-            tracing::error!(error = ?err, "startup failed");
+            // The error chain can quote config lines holding secrets: export only the outer context.
+            tracing::error!(error = %err, "startup failed");
             tracer.shutdown();
             return Err(err);
         }
