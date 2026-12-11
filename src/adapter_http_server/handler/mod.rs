@@ -16,6 +16,19 @@ mod release;
 mod release_gpg;
 mod translation;
 
+/// Empty gzip content for empty responses
+const EMPTY_GZIP: &[u8] = &[
+    0x1f, 0x8b, // magic number
+    0x08, // compression method (deflate)
+    0x00, // flags
+    0x00, 0x00, 0x00, 0x00, // modification time
+    0x00, // extra flags
+    0xff, // OS (unknown)
+    0x03, 0x00, // compressed data (empty deflate block)
+    0x00, 0x00, 0x00, 0x00, // CRC32
+    0x00, 0x00, 0x00, 0x00, // uncompressed size
+];
+
 pub fn build<AR, APK, HC>(suite: &str, codename: &str) -> axum::Router<ServerState<AR, APK, HC>>
 where
     AR: crate::domain::prelude::AptRepositoryReader + Clone,
@@ -89,6 +102,61 @@ where
             &format!("/dists/{name}/main/i18n/{{filename}}"),
             get(translation::handler::<AR, APK, HC>),
         )
+}
+
+/// A release with one amd64 package, built through the same path as a published one.
+#[cfg(test)]
+fn test_snapshot(description: &str) -> std::sync::Arc<crate::domain::entity::ReleaseSnapshot> {
+    use crate::domain::entity::{
+        ArchitectureMetadata, DebAsset, FileMetadata, Package, PackageControl, PackageMetadata,
+        ReleaseMetadata, ReleaseSnapshot,
+    };
+
+    let package = Package {
+        metadata: PackageMetadata {
+            control: PackageControl {
+                package: "pkg".into(),
+                version: "1.0".into(),
+                section: None,
+                priority: "optional".into(),
+                architecture: "amd64".into(),
+                maintainer: "Test <test@example.com>".into(),
+                description: vec![description.into()],
+                others: Default::default(),
+            },
+            file: FileMetadata {
+                size: 1,
+                sha256: "shasha".into(),
+            },
+        },
+        asset: DebAsset {
+            repo_owner: "owner".into(),
+            repo_name: "name".into(),
+            release_id: 1,
+            asset_id: 1,
+            filename: "pkg_1.0_amd64.deb".into(),
+            url: "http://example.com/pkg.deb".into(),
+            size: 1,
+            sha256: None,
+        },
+    };
+    let metadata = ReleaseMetadata {
+        origin: "o".into(),
+        label: "l".into(),
+        suite: "s".into(),
+        version: "v".into(),
+        codename: "c".into(),
+        date: chrono::DateTime::from_timestamp(949453322, 0).unwrap(),
+        architectures: vec![ArchitectureMetadata {
+            name: "amd64".into(),
+            packages: vec![package],
+            ..Default::default()
+        }],
+        components: vec!["main".into()],
+        description: "d".into(),
+        translation: Default::default(),
+    };
+    std::sync::Arc::new(ReleaseSnapshot::new(metadata).unwrap())
 }
 
 #[derive(Debug)]
@@ -266,8 +334,8 @@ mod tests {
             .returning(|| Box::pin(async { Err(storage_error()) }));
         apt.expect_release_gpg_signature()
             .returning(|| Box::pin(async { Err(storage_error()) }));
-        apt.expect_packages_file()
-            .returning(|_| Box::pin(async { Err(storage_error()) }));
+        apt.expect_snapshot()
+            .returning(|| Box::pin(async { Err(storage_error()) }));
         apt.expect_package()
             .returning(|_, _| Box::pin(async { Err(storage_error()) }));
         apt
@@ -395,5 +463,147 @@ mod tests {
             }
             assert!(text.contains("request started"), "{path}\n{text}");
         }
+    }
+
+    /// Fresh mock whose snapshot is A on the first fetch and B on any later one.
+    fn switching_state(
+        a: std::sync::Arc<crate::domain::entity::ReleaseSnapshot>,
+        b: std::sync::Arc<crate::domain::entity::ReleaseSnapshot>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> axum::extract::State<
+        ServerState<MockAptRepositoryService, MockApkRepositoryService, MockHealthCheck>,
+    > {
+        let mut apt_repository = MockAptRepositoryService::new();
+        apt_repository.expect_snapshot().returning(move || {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let snapshot = if n == 0 { a.clone() } else { b.clone() };
+            Box::pin(async move { Ok(Some(snapshot)) })
+        });
+        axum::extract::State(ServerState {
+            apt_repository,
+            apk_repository: MockApkRepositoryService::new(),
+            health_checker: MockHealthCheck,
+        })
+    }
+
+    #[tokio::test]
+    async fn should_answer_each_request_from_one_snapshot_when_release_switches() {
+        use axum::extract::Path;
+        use sha2::Digest;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::by_hash::{ByHashParams, TranslationByHashParams};
+
+        let a = super::test_snapshot("Package A");
+        let b = super::test_snapshot("Package B");
+        let (arch_a, arch_b) = (&a.metadata.architectures[0], &b.metadata.architectures[0]);
+        let (tr_a, tr_b) = (&a.metadata.translation, &b.metadata.translation);
+        assert_ne!(arch_a.plain_sha256, arch_b.plain_sha256);
+        assert_ne!(arch_a.compressed_sha256, arch_b.compressed_sha256);
+        assert_ne!(tr_a.plain_sha256, tr_b.plain_sha256);
+        assert_ne!(tr_a.compressed_sha256, tr_b.compressed_sha256);
+
+        let by_hash = |hash: &str| {
+            Path(ByHashParams {
+                arch: "amd64".to_string(),
+                hash: hash.to_string(),
+            })
+        };
+        let tr_by_hash = |hash: &str| {
+            Path(TranslationByHashParams {
+                hash: hash.to_string(),
+            })
+        };
+        let name = |filename: &str| Path(filename.to_string());
+        let amd64 = || Path("amd64".to_string());
+
+        for request in 0..8 {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let state = switching_state(a.clone(), b.clone(), calls.clone());
+            let (label, response, size, sha256) = match request {
+                0 => (
+                    "Packages",
+                    super::packages::handler(state, amd64()).await.unwrap(),
+                    arch_a.plain_size,
+                    &arch_a.plain_sha256,
+                ),
+                1 => (
+                    "Packages.gz",
+                    super::packages::gz_handler(state, amd64())
+                        .await
+                        .unwrap()
+                        .into_response(),
+                    arch_a.compressed_size,
+                    &arch_a.compressed_sha256,
+                ),
+                2 => (
+                    "Translation-en",
+                    super::translation::handler(state, name("Translation-en"))
+                        .await
+                        .unwrap(),
+                    tr_a.plain_size,
+                    &tr_a.plain_sha256,
+                ),
+                3 => (
+                    "Translation-en.gz",
+                    super::translation::handler(state, name("Translation-en.gz"))
+                        .await
+                        .unwrap(),
+                    tr_a.compressed_size,
+                    &tr_a.compressed_sha256,
+                ),
+                4 => (
+                    "by-hash Packages",
+                    super::by_hash::handler(state, by_hash(&arch_a.plain_sha256))
+                        .await
+                        .unwrap()
+                        .into_response(),
+                    arch_a.plain_size,
+                    &arch_a.plain_sha256,
+                ),
+                5 => (
+                    "by-hash Packages.gz",
+                    super::by_hash::handler(state, by_hash(&arch_a.compressed_sha256))
+                        .await
+                        .unwrap()
+                        .into_response(),
+                    arch_a.compressed_size,
+                    &arch_a.compressed_sha256,
+                ),
+                6 => (
+                    "by-hash Translation-en",
+                    super::by_hash::translation_handler(state, tr_by_hash(&tr_a.plain_sha256))
+                        .await
+                        .unwrap(),
+                    tr_a.plain_size,
+                    &tr_a.plain_sha256,
+                ),
+                _ => (
+                    "by-hash Translation-en.gz",
+                    super::by_hash::translation_handler(state, tr_by_hash(&tr_a.compressed_sha256))
+                        .await
+                        .unwrap(),
+                    tr_a.compressed_size,
+                    &tr_a.compressed_sha256,
+                ),
+            };
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{label}: snapshot fetches");
+            assert_eq!(response.status().as_u16(), 200, "{label}: status");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.len() as u64, size, "{label}: size");
+            assert_eq!(
+                &hex::encode(sha2::Sha256::digest(&body)),
+                sha256,
+                "{label}: sha256"
+            );
+        }
+    }
+
+    #[test]
+    fn should_match_domain_gzip_for_empty_body() {
+        assert_eq!(crate::domain::gzip(b"").unwrap(), super::EMPTY_GZIP);
     }
 }

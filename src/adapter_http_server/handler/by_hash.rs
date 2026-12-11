@@ -7,8 +7,8 @@ use crate::adapter_http_server::{HealthCheck, ServerState};
 
 #[derive(serde::Deserialize)]
 pub struct ByHashParams {
-    arch: String,
-    hash: String,
+    pub(super) arch: String,
+    pub(super) hash: String,
 }
 
 pub async fn handler<AR, APK, HC>(
@@ -20,31 +20,34 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let Some(hash_match) = state
+    let snapshot = state
         .apt_repository
-        .find_architecture_by_hash(&params.hash)
+        .snapshot()
         .await
-        .map_err(|err| ApiError::internal("unable to find architecture by hash", err))?
+        .map_err(|err| ApiError::internal("unable to find architecture by hash", err))?;
+    let Some((architecture, compressed, body)) = snapshot
+        .as_deref()
+        .and_then(|snapshot| snapshot.packages_by_hash(&params.hash))
     else {
         return Err(ApiError::not_found("hash not found"));
     };
 
     // Verify the architecture matches
-    if hash_match.architecture != params.arch {
+    if architecture != params.arch {
         return Err(ApiError::not_found("hash not found for this architecture"));
     }
 
-    let content_type = if hash_match.compressed {
+    let content_type = if compressed {
         "application/gzip"
     } else {
         "text/plain; charset=utf-8"
     };
-    Ok(([(header::CONTENT_TYPE, content_type)], hash_match.body).into_response())
+    Ok(([(header::CONTENT_TYPE, content_type)], body.to_vec()).into_response())
 }
 
 #[derive(serde::Deserialize)]
 pub struct TranslationByHashParams {
-    hash: String,
+    pub(super) hash: String,
 }
 
 pub async fn translation_handler<AR, APK, HC>(
@@ -56,44 +59,45 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let Some(found) = state
+    let snapshot = state
         .apt_repository
-        .find_translation_by_hash(&params.hash)
+        .snapshot()
         .await
-        .map_err(|err| ApiError::internal("unable to find translation by hash", err))?
+        .map_err(|err| ApiError::internal("unable to find translation by hash", err))?;
+    let Some((compressed, body)) = snapshot
+        .as_deref()
+        .and_then(|snapshot| snapshot.translation_by_hash(&params.hash))
     else {
         return Err(ApiError::not_found("hash not found"));
     };
 
-    let content_type = if found.compressed {
+    let content_type = if compressed {
         "application/gzip"
     } else {
         "text/plain"
     };
-    Ok(([(header::CONTENT_TYPE, content_type)], found.body).into_response())
+    Ok(([(header::CONTENT_TYPE, content_type)], body.to_vec()).into_response())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::marker::PhantomData;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use axum::extract::{Path, State};
     use axum::response::IntoResponse;
     use sha2::Digest;
 
+    use crate::adapter_http_server::handler::test_snapshot;
     use crate::adapter_http_server::{HealthCheck, ServerState};
     use crate::adapter_sqlite::SqliteStorage;
     use crate::domain::entity::{
-        ArchitectureMetadata, DebAsset, FileMetadata, Package, PackageControl, PackageMetadata,
-        ReleaseMetadata, TranslationMetadata,
+        DebAsset, FileMetadata, Package, PackageControl, PackageMetadata, ReleaseSnapshot,
     };
     use crate::domain::prelude::{
-        AptRepositoryWriter, ArchitectureHashMatch, MockApkRepositoryService,
-        MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, MockPackageStore,
-        MockReleaseStore, MockReleaseTracker, PGPCipher, PackageStore, ReleaseIdentifier,
+        AptRepositoryWriter, Clock, MockApkRepositoryService, MockAptRepositoryService,
+        MockDebMetadataExtractor, MockPackageSource, PGPCipher, PackageStore, ReleaseIdentifier,
     };
     use crate::domain::{AptRepositoryService, Config};
 
@@ -108,150 +112,132 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn should_return_plain_packages_by_hash() {
+    fn serving(
+        snapshot: Arc<ReleaseSnapshot>,
+    ) -> State<ServerState<MockAptRepositoryService, MockApkRepositoryService, MockHealthCheck>>
+    {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_find_architecture_by_hash()
-            .withf(|hash| hash == "abc123")
+            .expect_snapshot()
             .once()
-            .return_once(|_| {
-                Box::pin(async {
-                    Ok(Some(ArchitectureHashMatch {
-                        architecture: "amd64".to_string(),
-                        compressed: false,
-                        body: b"Package: test\n".to_vec(),
-                    }))
-                })
-            });
+            .return_once(|| Box::pin(async { Ok(Some(snapshot)) }));
+        State(ServerState {
+            apt_repository,
+            apk_repository: MockApkRepositoryService::new(),
+            health_checker: MockHealthCheck,
+        })
+    }
 
-        let res = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(ByHashParams {
-                arch: "amd64".to_string(),
-                hash: "abc123".to_string(),
-            }),
-        )
-        .await
-        .unwrap();
-
-        let response = res.into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert_eq!(
-            response.headers().get("content-type").unwrap(),
-            "text/plain; charset=utf-8"
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(body.as_ref(), b"Package: test\n");
+    fn params(arch: &str, hash: &str) -> Path<ByHashParams> {
+        Path(ByHashParams {
+            arch: arch.to_string(),
+            hash: hash.to_string(),
+        })
     }
 
     #[tokio::test]
-    async fn should_return_compressed_packages_by_hash() {
-        let mut apt_repository = MockAptRepositoryService::new();
-        apt_repository
-            .expect_find_architecture_by_hash()
-            .withf(|hash| hash == "def456")
-            .once()
-            .return_once(|_| {
-                Box::pin(async {
-                    Ok(Some(ArchitectureHashMatch {
-                        architecture: "arm64".to_string(),
-                        compressed: true,
-                        body: vec![0x1f, 0x8b, 0x00, 0xff],
-                    }))
-                })
-            });
+    async fn should_return_plain_and_compressed_packages_by_hash() {
+        for compressed in [false, true] {
+            let snapshot = test_snapshot("A test package");
+            let arch = &snapshot.metadata.architectures[0];
+            let file = snapshot.packages("amd64").unwrap();
+            let (hash, content_type, expected) = if compressed {
+                (
+                    arch.compressed_sha256.clone(),
+                    "application/gzip",
+                    file.compressed.clone(),
+                )
+            } else {
+                (
+                    arch.plain_sha256.clone(),
+                    "text/plain; charset=utf-8",
+                    file.plain.clone(),
+                )
+            };
 
-        let res = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(ByHashParams {
-                arch: "arm64".to_string(),
-                hash: "def456".to_string(),
-            }),
-        )
-        .await
-        .unwrap();
+            let response = super::handler(serving(snapshot), params("amd64", &hash))
+                .await
+                .unwrap()
+                .into_response();
 
-        let response = res.into_response();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert_eq!(
-            response.headers().get("content-type").unwrap(),
-            "application/gzip"
-        );
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(body.as_ref(), [0x1f, 0x8b, 0x00, 0xff]);
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                content_type
+            );
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), expected);
+        }
     }
 
     #[tokio::test]
     async fn should_return_not_found_for_unknown_hash() {
-        let mut apt_repository = MockAptRepositoryService::new();
-        apt_repository
-            .expect_find_architecture_by_hash()
-            .once()
-            .return_once(|_| Box::pin(async { Ok(None) }));
-
-        let result = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(ByHashParams {
-                arch: "amd64".to_string(),
-                hash: "unknown".to_string(),
-            }),
-        )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        let other = test_snapshot("Another package");
+        let other_hash = other.metadata.architectures[0].plain_sha256.clone();
+        for hash in ["unknown".to_string(), other_hash] {
+            let err = super::handler(
+                serving(test_snapshot("A test package")),
+                params("amd64", &hash),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+            assert_eq!(err.message, "hash not found");
+        }
     }
 
     #[tokio::test]
     async fn should_return_not_found_for_mismatched_architecture() {
+        let snapshot = test_snapshot("A test package");
+        let hash = snapshot.metadata.architectures[0].plain_sha256.clone();
+        let err = super::handler(serving(snapshot), params("arm64", &hash))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "hash not found for this architecture");
+    }
+
+    fn unpublished()
+    -> State<ServerState<MockAptRepositoryService, MockApkRepositoryService, MockHealthCheck>> {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_find_architecture_by_hash()
+            .expect_snapshot()
             .once()
-            .return_once(|_| {
-                Box::pin(async {
-                    Ok(Some(ArchitectureHashMatch {
-                        architecture: "arm64".to_string(),
-                        compressed: false,
-                        body: Vec::new(),
-                    }))
-                })
-            });
+            .return_once(|| Box::pin(async { Ok(None) }));
+        State(ServerState {
+            apt_repository,
+            apk_repository: MockApkRepositoryService::new(),
+            health_checker: MockHealthCheck,
+        })
+    }
 
-        let result = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(ByHashParams {
-                arch: "amd64".to_string(),
-                hash: "somehash".to_string(),
+    #[tokio::test]
+    async fn should_return_not_found_when_nothing_is_published_for_packages_by_hash() {
+        let err = super::handler(unpublished(), params("amd64", "abc"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "hash not found");
+    }
+
+    #[tokio::test]
+    async fn should_return_not_found_when_nothing_is_published_for_translation_by_hash() {
+        let err = super::translation_handler(
+            unpublished(),
+            Path(super::TranslationByHashParams {
+                hash: "abc".to_string(),
             }),
         )
-        .await;
-
-        assert!(result.is_err());
-        let err = result.err().unwrap();
+        .await
+        .err()
+        .unwrap();
         assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "hash not found");
     }
 
     #[derive(Clone)]
@@ -317,17 +303,27 @@ mod tests {
         }
     }
 
-    fn service(
-        storage: &SqliteStorage,
-    ) -> AptRepositoryService<
-        chrono::Utc,
+    // A fixed date lets a release rebuilt at startup compare equal to the one built before.
+    #[derive(Clone)]
+    struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now() -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(949453322, 0).unwrap()
+        }
+    }
+
+    type TestService = AptRepositoryService<
+        FixedClock,
         MockPackageSource,
         SqliteStorage,
         MockDebMetadataExtractor,
         NoPgp,
         SqliteStorage,
         SqliteStorage,
-    > {
+    >;
+
+    fn service(storage: &SqliteStorage) -> TestService {
         AptRepositoryService {
             config: Arc::new(Config {
                 origin: "o".into(),
@@ -345,15 +341,24 @@ mod tests {
             pgp_cipher: NoPgp,
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            snapshot: Default::default(),
         }
     }
 
-    async fn serve(storage: &SqliteStorage) -> std::net::SocketAddr {
+    // A new service with an empty snapshot, republished from storage as startup does.
+    async fn restarted(storage: &SqliteStorage) -> TestService {
+        let service = service(storage);
+        service.rebuild_stored_release().await.unwrap();
+        service
+    }
+
+    async fn serve(apt_repository: TestService) -> std::net::SocketAddr {
+        let health_checker = apt_repository.release_storage.clone();
         let app = crate::adapter_http_server::handler::build("stable", "cucumber").with_state(
             ServerState {
-                apt_repository: service(storage),
+                apt_repository,
                 apk_repository: mock_apk(),
-                health_checker: storage.clone(),
+                health_checker,
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -445,14 +450,15 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            service(&storage).synchronize().await.unwrap();
+            let synced = service(&storage);
+            synced.synchronize().await.unwrap();
 
-            let addr = serve(&storage).await;
+            let addr = serve(synced.clone()).await;
             assert_translation_by_hash(addr, "before reopen").await;
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let addr = serve(&storage).await;
+        let addr = serve(restarted(&storage).await).await;
         assert_translation_by_hash(addr, "after reopen").await;
     }
 
@@ -464,66 +470,103 @@ mod tests {
         mock
     }
 
-    async fn assert_empty_release_is_consistent(addr: std::net::SocketAddr, phase: &str) -> String {
+    // The entries of a Release checksum section, in file order.
+    fn listed(release: &str, section: &str) -> Vec<(String, usize, String)> {
+        release
+            .split_once(section)
+            .map(|(_, rest)| rest)
+            .unwrap_or_default()
+            .lines()
+            .take_while(|line| line.starts_with(' '))
+            .map(|line| {
+                let mut parts = line.split_whitespace();
+                let checksum = parts.next().unwrap().to_string();
+                let size = parts.next().unwrap().parse().unwrap();
+                (parts.next().unwrap().to_string(), size, checksum)
+            })
+            .collect()
+    }
+
+    async fn assert_listed_files_match(
+        addr: std::net::SocketAddr,
+        phase: &str,
+        expected_paths: &[&str],
+    ) -> String {
         let response = reqwest::get(format!("http://{addr}/dists/stable/Release"))
             .await
             .unwrap();
         assert_eq!(response.status().as_u16(), 200, "{phase}: Release status");
         let release = response.text().await.unwrap();
 
-        let entries: Vec<(String, usize, String)> = release
-            .split_once("SHA256:\n")
-            .map(|(_, section)| section)
-            .unwrap_or_default()
-            .lines()
-            .take_while(|line| line.starts_with(' '))
-            .map(|line| {
-                let mut parts = line.split_whitespace();
-                let hash = parts.next().unwrap().to_string();
-                let size = parts.next().unwrap().parse().unwrap();
-                (parts.next().unwrap().to_string(), size, hash)
-            })
-            .collect();
-        let paths: Vec<&str> = entries.iter().map(|(path, _, _)| path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "main/binary-amd64/Packages",
-                "main/binary-amd64/Packages.gz",
-                "main/i18n/Translation-en",
-                "main/i18n/Translation-en.gz",
-            ],
-            "{phase}: listed indexes"
-        );
-
-        for (path, size, hash) in &entries {
-            let response = reqwest::get(format!("http://{addr}/dists/stable/{path}"))
-                .await
-                .unwrap();
-            assert_eq!(response.status().as_u16(), 200, "{phase}: {path} status");
-            let body = response.bytes().await.unwrap();
-            assert_eq!(body.len(), *size, "{phase}: {path} size");
-            assert_eq!(
-                hex::encode(sha2::Sha256::digest(&body)),
-                *hash,
-                "{phase}: {path} hash"
+        // Architecture order is not fixed, so compare sorted: a duplicate still fails.
+        let mut sections = Vec::new();
+        let mut orders = Vec::new();
+        for (name, header) in [("MD5Sum", "MD5Sum:\n"), ("SHA256", "SHA256:\n")] {
+            let entries = listed(&release, header);
+            let mut paths: Vec<&str> = entries.iter().map(|(path, _, _)| path.as_str()).collect();
+            orders.push(
+                paths
+                    .iter()
+                    .map(|path| path.to_string())
+                    .collect::<Vec<_>>(),
             );
+            paths.sort_unstable();
+            assert_eq!(
+                paths, expected_paths,
+                "{phase}: {name} listed indexes, without duplicates"
+            );
+            let map: BTreeMap<String, (usize, String)> = entries
+                .into_iter()
+                .map(|(path, size, checksum)| (path, (size, checksum)))
+                .collect();
+            sections.push(map);
+        }
+        assert_eq!(orders[0], orders[1], "{phase}: MD5Sum and SHA256 order");
+        let [md5s, sha256s] = <[_; 2]>::try_from(sections).unwrap();
 
-            if path.contains("binary-amd64/") {
-                let response = reqwest::get(format!(
-                    "http://{addr}/dists/stable/main/binary-amd64/by-hash/SHA256/{hash}"
-                ))
-                .await
-                .unwrap();
+        let client = reqwest::Client::new();
+        for (path, (size, sha256)) in &sha256s {
+            let (md5_size, md5) = &md5s[path];
+            assert_eq!(md5_size, size, "{phase}: {path} MD5Sum and SHA256 sizes");
+            let url = format!("http://{addr}/dists/stable/{path}");
+            let (parent, _) = path.rsplit_once('/').unwrap();
+            let by_hash_url =
+                format!("http://{addr}/dists/stable/{parent}/by-hash/SHA256/{sha256}");
+
+            for (kind, url) in [("path", &url), ("by-hash", &by_hash_url)] {
+                let response = reqwest::get(url).await.unwrap();
                 assert_eq!(
                     response.status().as_u16(),
                     200,
-                    "{phase}: by-hash {path} status"
+                    "{phase}: {path} {kind} status"
+                );
+                let body = response.bytes().await.unwrap();
+                assert_eq!(body.len(), *size, "{phase}: {path} {kind} size");
+                assert_eq!(
+                    hex::encode(sha2::Sha256::digest(&body)),
+                    *sha256,
+                    "{phase}: {path} {kind} sha256"
                 );
                 assert_eq!(
-                    response.bytes().await.unwrap(),
-                    body,
-                    "{phase}: by-hash {path} bytes"
+                    hex::encode(md5::Md5::digest(&body)),
+                    *md5,
+                    "{phase}: {path} {kind} md5"
+                );
+
+                let head = client.head(url).send().await.unwrap();
+                assert_eq!(
+                    head.status().as_u16(),
+                    200,
+                    "{phase}: {path} {kind} HEAD status"
+                );
+                let content_length = head
+                    .headers()
+                    .get("content-length")
+                    .unwrap_or_else(|| panic!("{phase}: {path} {kind} HEAD has no content-length"));
+                assert_eq!(
+                    content_length.to_str().unwrap().parse::<usize>().unwrap(),
+                    *size,
+                    "{phase}: {path} {kind} HEAD content-length"
                 );
             }
         }
@@ -531,6 +574,13 @@ mod tests {
         assert_translation_by_hash(addr, phase).await;
         release
     }
+
+    const EMPTY_PATHS: [&str; 4] = [
+        "main/binary-amd64/Packages",
+        "main/binary-amd64/Packages.gz",
+        "main/i18n/Translation-en",
+        "main/i18n/Translation-en.gz",
+    ];
 
     #[tokio::test]
     async fn should_serve_consistent_empty_release_on_fresh_install_when_every_repository_fails() {
@@ -551,162 +601,74 @@ mod tests {
             sync.package_source = failing_source();
             assert!(sync.synchronize().await.is_err());
 
-            let addr = serve(&storage).await;
-            assert_empty_release_is_consistent(addr, "fresh install").await
+            let addr = serve(sync.clone()).await;
+            assert_listed_files_match(addr, "fresh install", &EMPTY_PATHS).await
         };
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let addr = serve(&storage).await;
-        let reopened_release = assert_empty_release_is_consistent(addr, "after reopen").await;
+        let addr = serve(restarted(&storage).await).await;
+        let reopened_release = assert_listed_files_match(addr, "after reopen", &EMPTY_PATHS).await;
         assert_eq!(reopened_release, first_release);
     }
 
-    fn release_with(description: &str) -> ReleaseMetadata {
-        let architectures = vec![
-            ArchitectureMetadata::from_packages(
-                "amd64".into(),
-                vec![package(1, "tool", "amd64", &[description])],
-            )
-            .unwrap(),
+    #[tokio::test]
+    async fn should_serve_every_listed_file_with_release_size_and_checksums() {
+        const PATHS: [&str; 6] = [
+            "main/binary-amd64/Packages",
+            "main/binary-amd64/Packages.gz",
+            "main/binary-arm64/Packages",
+            "main/binary-arm64/Packages.gz",
+            "main/i18n/Translation-en",
+            "main/i18n/Translation-en.gz",
         ];
-        ReleaseMetadata {
-            origin: "o".into(),
-            label: "l".into(),
-            suite: "s".into(),
-            version: "v".into(),
-            codename: "c".into(),
-            date: chrono::Utc::now(),
-            translation: TranslationMetadata::from_architectures(&architectures).unwrap(),
-            architectures,
-            components: vec!["main".to_string()],
-            description: "d".into(),
-        }
-    }
-
-    // Returns `first` on the first load and `later` afterwards, counting loads.
-    fn sequenced_store(
-        first: ReleaseMetadata,
-        later: ReleaseMetadata,
-        loads: Arc<AtomicUsize>,
-    ) -> MockReleaseStore {
-        let mut mock = MockReleaseStore::new();
-        mock.expect_find_latest_release().returning(move || {
-            let release = if loads.fetch_add(1, Ordering::SeqCst) == 0 {
-                first.clone()
-            } else {
-                later.clone()
-            };
-            Box::pin(async move { Some(release) })
-        });
-        mock
-    }
-
-    fn sequenced_service(
-        first: ReleaseMetadata,
-        later: ReleaseMetadata,
-        loads: Arc<AtomicUsize>,
-    ) -> AptRepositoryService<
-        chrono::Utc,
-        MockPackageSource,
-        MockReleaseStore,
-        MockDebMetadataExtractor,
-        NoPgp,
-        MockReleaseTracker,
-        MockPackageStore,
-    > {
-        AptRepositoryService {
-            config: Arc::new(Config {
-                origin: "o".into(),
-                label: "l".into(),
-                suite: "s".into(),
-                version: "v".into(),
-                codename: "c".into(),
-                description: "d".into(),
-                repositories: vec![],
-            }),
-            clock: PhantomData,
-            package_source: mock_source(),
-            release_storage: sequenced_store(first, later, loads),
-            deb_extractor: mock_extractor(),
-            pgp_cipher: NoPgp,
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn should_serve_translation_by_hash_from_matched_release_when_sync_lands_between_loads() {
-        let a = release_with("Alpha tool");
-        let b = release_with("Beta tool");
-        assert_ne!(a.translation.plain_sha256, b.translation.plain_sha256);
-        assert_ne!(
-            a.translation.compressed_sha256,
-            b.translation.compressed_sha256
-        );
-
-        for hash in [
-            a.translation.plain_sha256.clone(),
-            a.translation.compressed_sha256.clone(),
-        ] {
-            let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
-
-            let response = super::translation_handler(
-                State(ServerState {
-                    apt_repository,
-                    apk_repository: mock_apk(),
-                    health_checker: MockHealthCheck,
-                }),
-                Path(super::TranslationByHashParams { hash: hash.clone() }),
-            )
-            .await
-            .unwrap();
-
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        let with_fields = |mut package: Package| {
+            package
+                .metadata
+                .control
+                .others
+                .insert("Homepage".into(), vec!["https://example.com/tool".into()]);
+            package
+                .metadata
+                .control
+                .others
+                .insert("Depends".into(), vec!["libc6 (>= 2.28)".into()]);
+            package
+        };
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            let alpha = ["Alpha tool", "Long alpha line", "Another alpha line"];
+            storage
+                .insert_scanned_packages(
+                    &[ReleaseIdentifier {
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        release_id: 1,
+                    }],
+                    &[
+                        with_fields(package(1, "alpha", "amd64", &alpha)),
+                        with_fields(package(2, "beta", "amd64", &["Beta tool", "Beta detail"])),
+                        with_fields(package(3, "alpha", "arm64", &alpha)),
+                        with_fields(package(
+                            4,
+                            "gamma",
+                            "arm64",
+                            &["Gamma tool", "Gamma detail"],
+                        )),
+                    ],
+                )
                 .await
                 .unwrap();
-            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
-            assert_eq!(loads.load(Ordering::SeqCst), 1);
+            let synced = service(&storage);
+            synced.synchronize().await.unwrap();
+
+            let addr = serve(synced.clone()).await;
+            assert_listed_files_match(addr, "after sync", &PATHS).await;
         }
-    }
 
-    #[tokio::test]
-    async fn should_serve_packages_by_hash_from_matched_release_when_sync_lands_between_loads() {
-        let a = release_with("Alpha tool");
-        let b = release_with("Beta tool");
-        let (a_arch, b_arch) = (&a.architectures[0], &b.architectures[0]);
-        assert_ne!(a_arch.plain_sha256, b_arch.plain_sha256);
-        assert_ne!(a_arch.compressed_sha256, b_arch.compressed_sha256);
-
-        for hash in [
-            a_arch.plain_sha256.clone(),
-            a_arch.compressed_sha256.clone(),
-        ] {
-            let loads = Arc::new(AtomicUsize::new(0));
-            let apt_repository = sequenced_service(a.clone(), b.clone(), loads.clone());
-
-            let response = super::handler(
-                State(ServerState {
-                    apt_repository,
-                    apk_repository: mock_apk(),
-                    health_checker: MockHealthCheck,
-                }),
-                Path(super::ByHashParams {
-                    arch: "amd64".into(),
-                    hash: hash.clone(),
-                }),
-            )
-            .await
-            .unwrap()
-            .into_response();
-
-            assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            assert_eq!(hex::encode(sha2::Sha256::digest(&body)), hash);
-            assert_eq!(loads.load(Ordering::SeqCst), 1);
-        }
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let addr = serve(restarted(&storage).await).await;
+        assert_listed_files_match(addr, "after reopen", &PATHS).await;
     }
 }

@@ -212,7 +212,7 @@ impl<'a> std::fmt::Display for SerializedReleaseMetadata<'a> {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ArchitectureMetadata {
     pub name: String,
     pub plain_md5: String,
@@ -225,23 +225,103 @@ pub struct ArchitectureMetadata {
 }
 
 impl ArchitectureMetadata {
-    pub fn from_packages(name: String, packages: Vec<Package>) -> std::io::Result<Self> {
-        let content = packages_content(&packages);
+    fn set_checksums(&mut self, file: &IndexFile) {
+        (self.plain_md5, self.plain_sha256, self.plain_size) = checksums(&file.plain);
+        (
+            self.compressed_md5,
+            self.compressed_sha256,
+            self.compressed_size,
+        ) = checksums(&file.compressed);
+    }
+}
+
+fn checksums(bytes: &[u8]) -> (String, String, u64) {
+    (
+        hex::encode(md5::Md5::digest(bytes)),
+        hex::encode(sha2::Sha256::digest(bytes)),
+        bytes.len() as u64,
+    )
+}
+
+/// An index file in its plain and gzip forms, built once.
+#[derive(Debug, Clone, Default)]
+pub struct IndexFile {
+    pub plain: Vec<u8>,
+    pub compressed: Vec<u8>,
+}
+
+impl IndexFile {
+    pub fn new(content: String) -> std::io::Result<Self> {
         let compressed = super::gzip(content.as_bytes())?;
         Ok(Self {
-            name,
-            plain_md5: hex::encode(md5::Md5::digest(content.as_bytes())),
-            plain_sha256: hex::encode(sha2::Sha256::digest(content.as_bytes())),
-            plain_size: content.len() as u64,
-            compressed_md5: hex::encode(md5::Md5::digest(&compressed)),
-            compressed_sha256: hex::encode(sha2::Sha256::digest(&compressed)),
-            compressed_size: compressed.len() as u64,
-            packages,
+            plain: content.into_bytes(),
+            compressed,
         })
     }
 }
 
-pub fn packages_content(packages: &[Package]) -> String {
+/// A Release and the index files it lists, built together so the checksums match the bytes.
+#[derive(Debug, Clone)]
+pub struct ReleaseSnapshot {
+    pub metadata: ReleaseMetadata,
+    packages: HashMap<String, IndexFile>,
+    pub translation: IndexFile,
+}
+
+impl ReleaseSnapshot {
+    /// Builds every index file once from the packages in `metadata`, and replaces any
+    /// checksums in `metadata` with ones computed from those bytes.
+    pub fn new(mut metadata: ReleaseMetadata) -> std::io::Result<Self> {
+        let mut packages = HashMap::new();
+        for arch in &mut metadata.architectures {
+            let file = IndexFile::new(packages_content(&arch.packages))?;
+            arch.set_checksums(&file);
+            packages.insert(arch.name.clone(), file);
+        }
+        let translation = translation_index(&metadata.architectures)?;
+        metadata.translation = TranslationMetadata::from_index(&translation);
+        Ok(Self {
+            metadata,
+            packages,
+            translation,
+        })
+    }
+
+    pub fn packages(&self, arch: &str) -> Option<&IndexFile> {
+        self.packages.get(arch)
+    }
+
+    /// The architecture, whether the hash named the compressed form, and the bytes.
+    pub fn packages_by_hash(&self, sha256: &str) -> Option<(&str, bool, &[u8])> {
+        self.metadata.architectures.iter().find_map(|arch| {
+            let file = self.packages.get(&arch.name)?;
+            if arch.plain_sha256 == sha256 {
+                Some((arch.name.as_str(), false, file.plain.as_slice()))
+            } else if arch.compressed_sha256 == sha256 {
+                Some((arch.name.as_str(), true, file.compressed.as_slice()))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// None when the release has no architectures, since it then lists no Translation file.
+    pub fn translation_by_hash(&self, sha256: &str) -> Option<(bool, &[u8])> {
+        if self.metadata.architectures.is_empty() {
+            return None;
+        }
+        let translation = &self.metadata.translation;
+        if translation.plain_sha256 == sha256 {
+            Some((false, self.translation.plain.as_slice()))
+        } else if translation.compressed_sha256 == sha256 {
+            Some((true, self.translation.compressed.as_slice()))
+        } else {
+            None
+        }
+    }
+}
+
+fn packages_content(packages: &[Package]) -> String {
     packages
         .iter()
         .map(|package| package.serialize().to_string())
@@ -275,23 +355,31 @@ pub struct TranslationMetadata {
 
 impl TranslationMetadata {
     pub fn from_architectures(architectures: &[ArchitectureMetadata]) -> std::io::Result<Self> {
-        let content = translation_content(architectures);
-        let compressed = super::gzip(content.as_bytes())?;
-        Ok(Self {
-            plain_md5: hex::encode(md5::Md5::digest(content.as_bytes())),
-            plain_sha256: hex::encode(sha2::Sha256::digest(content.as_bytes())),
-            plain_size: content.len() as u64,
-            compressed_md5: hex::encode(md5::Md5::digest(&compressed)),
-            compressed_sha256: hex::encode(sha2::Sha256::digest(&compressed)),
-            compressed_size: compressed.len() as u64,
-        })
+        Ok(Self::from_index(&translation_index(architectures)?))
     }
+
+    fn from_index(file: &IndexFile) -> Self {
+        let (plain_md5, plain_sha256, plain_size) = checksums(&file.plain);
+        let (compressed_md5, compressed_sha256, compressed_size) = checksums(&file.compressed);
+        Self {
+            plain_md5,
+            plain_sha256,
+            plain_size,
+            compressed_md5,
+            compressed_sha256,
+            compressed_size,
+        }
+    }
+}
+
+fn translation_index(architectures: &[ArchitectureMetadata]) -> std::io::Result<IndexFile> {
+    IndexFile::new(translation_content(architectures))
 }
 
 /// One entry per package name, sorted by name. When a name has several packages the lowest
 /// (architecture, version) pair, in string order, wins. The pair is unique within a release,
 /// so the content never depends on storage order.
-pub fn translation_content(architectures: &[ArchitectureMetadata]) -> String {
+fn translation_content(architectures: &[ArchitectureMetadata]) -> String {
     let mut winners: BTreeMap<&str, &PackageControl> = BTreeMap::new();
     for control in architectures
         .iter()

@@ -4,27 +4,11 @@
 //! We provide actual English descriptions in Translation-en, and return empty
 //! content for other languages to avoid 404 errors.
 
-use std::io::Write;
-
 use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use flate2::write::GzEncoder;
 
 use crate::adapter_http_server::{HealthCheck, ServerState};
-
-/// Empty gzip content for empty responses
-const EMPTY_GZIP: &[u8] = &[
-    0x1f, 0x8b, // magic number
-    0x08, // compression method (deflate)
-    0x00, // flags
-    0x00, 0x00, 0x00, 0x00, // modification time
-    0x00, // extra flags
-    0xff, // OS (unknown)
-    0x03, 0x00, // compressed data (empty deflate block)
-    0x00, 0x00, 0x00, 0x00, // CRC32
-    0x00, 0x00, 0x00, 0x00, // uncompressed size
-];
 
 /// Empty bzip2 content
 const EMPTY_BZ2: &[u8] = &[
@@ -94,32 +78,28 @@ where
 
     tracing::debug!(lang = %lang, compression = ?compression, "serving translation file");
 
-    // Get content for English, empty for other languages
-    let content = if lang == "en" {
+    // English comes from the published snapshot, other languages are empty
+    let snapshot = if lang == "en" {
         state
             .apt_repository
-            .translation_file()
+            .snapshot()
             .await
             .map_err(|err| super::ApiError::internal("unable to fetch translation file", err))?
     } else {
-        String::new()
+        None
     };
 
     Ok(match compression {
-        Compression::None => ([(header::CONTENT_TYPE, "text/plain")], content).into_response(),
+        Compression::None => {
+            let plain = snapshot
+                .map(|snapshot| snapshot.translation.plain.clone())
+                .unwrap_or_default();
+            ([(header::CONTENT_TYPE, "text/plain")], plain).into_response()
+        }
         Compression::Gzip => {
-            if content.is_empty() {
-                return Ok(
-                    ([(header::CONTENT_TYPE, "application/gzip")], EMPTY_GZIP).into_response()
-                );
-            }
-            let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(content.as_bytes()).map_err(|err| {
-                super::ApiError::internal("unable to compress translation file", err)
-            })?;
-            let compressed = encoder.finish().map_err(|err| {
-                super::ApiError::internal("unable to compress translation file", err)
-            })?;
+            let compressed = snapshot
+                .map(|snapshot| snapshot.translation.compressed.clone())
+                .unwrap_or_else(|| super::EMPTY_GZIP.to_vec());
             ([(header::CONTENT_TYPE, "application/gzip")], compressed).into_response()
         }
         Compression::Bzip2 => {
@@ -136,6 +116,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::EMPTY_GZIP;
     use super::*;
     use axum::extract::{Path, State};
     use axum::http::StatusCode;
@@ -177,17 +158,32 @@ mod tests {
         assert_eq!(parse_translation_filename("Packages"), None);
     }
 
-    #[tokio::test]
-    async fn should_return_plain_translation_when_en_requested() {
+    async fn body_of(response: Response) -> Vec<u8> {
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    fn serving(
+        snapshot: Option<std::sync::Arc<crate::domain::entity::ReleaseSnapshot>>,
+    ) -> MockAptRepositoryService {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_translation_file()
+            .expect_snapshot()
             .once()
-            .return_once(|| Box::pin(async { Ok(String::from("Description: test")) }));
+            .return_once(|| Box::pin(async { Ok(snapshot) }));
+        apt_repository
+    }
+
+    #[tokio::test]
+    async fn should_return_plain_translation_when_en_requested() {
+        let snapshot = super::super::test_snapshot("A test package");
+        let expected = snapshot.translation.plain.clone();
 
         let response = handler(
             State(ServerState {
-                apt_repository,
+                apt_repository: serving(Some(snapshot)),
                 apk_repository: MockApkRepositoryService::new(),
                 health_checker: MockHealthCheck,
             }),
@@ -202,12 +198,41 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "text/plain"
         );
+        assert_eq!(body_of(response).await, expected);
+    }
+
+    #[tokio::test]
+    async fn should_return_empty_translation_when_nothing_is_published() {
+        for (name, content_type, expected) in [
+            ("Translation-en", "text/plain", Vec::new()),
+            ("Translation-en.gz", "application/gzip", EMPTY_GZIP.to_vec()),
+        ] {
+            let response = handler(
+                State(ServerState {
+                    apt_repository: serving(None),
+                    apk_repository: MockApkRepositoryService::new(),
+                    health_checker: MockHealthCheck,
+                }),
+                Path(name.to_string()),
+            )
+            .await
+            .unwrap()
+            .into_response();
+
+            assert_eq!(response.status(), StatusCode::OK, "{name}");
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                content_type,
+                "{name}"
+            );
+            assert_eq!(body_of(response).await, expected, "{name}");
+        }
     }
 
     #[tokio::test]
     async fn should_return_empty_translation_when_other_lang_requested() {
         let apt_repository = MockAptRepositoryService::new();
-        // No expectations - translation_file should not be called for non-English
+        // No expectations - snapshot should not be fetched for non-English
 
         let response = handler(
             State(ServerState {
@@ -230,15 +255,12 @@ mod tests {
 
     #[tokio::test]
     async fn should_return_compressed_translation_when_gz_requested() {
-        let mut apt_repository = MockAptRepositoryService::new();
-        apt_repository
-            .expect_translation_file()
-            .once()
-            .return_once(|| Box::pin(async { Ok(String::from("Description: test")) }));
+        let snapshot = super::super::test_snapshot("A test package");
+        let expected = snapshot.translation.compressed.clone();
 
         let response = handler(
             State(ServerState {
-                apt_repository,
+                apt_repository: serving(Some(snapshot)),
                 apk_repository: MockApkRepositoryService::new(),
                 health_checker: MockHealthCheck,
             }),
@@ -253,6 +275,7 @@ mod tests {
             response.headers().get("content-type").unwrap(),
             "application/gzip"
         );
+        assert_eq!(body_of(response).await, expected);
     }
 
     #[tokio::test]
@@ -332,7 +355,7 @@ mod tests {
     async fn should_return_error_when_translation_fetch_fails() {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_translation_file()
+            .expect_snapshot()
             .once()
             .return_once(|| Box::pin(async { Err(anyhow::anyhow!("fetch error")) }));
 
