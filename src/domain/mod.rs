@@ -33,7 +33,7 @@ fn apk_tar_entry(path: &str, data: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(entry)
 }
 
-fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(data)?;
     encoder.finish()

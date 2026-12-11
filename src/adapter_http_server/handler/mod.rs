@@ -601,4 +601,9 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn should_match_domain_gzip_for_empty_body() {
+        assert_eq!(crate::domain::gzip(b"").unwrap(), super::EMPTY_GZIP);
+    }
 }

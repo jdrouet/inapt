@@ -201,6 +201,45 @@ mod tests {
         assert_eq!(err.message, "hash not found for this architecture");
     }
 
+    fn unpublished()
+    -> State<ServerState<MockAptRepositoryService, MockApkRepositoryService, MockHealthCheck>> {
+        let mut apt_repository = MockAptRepositoryService::new();
+        apt_repository
+            .expect_snapshot()
+            .once()
+            .return_once(|| Box::pin(async { Ok(None) }));
+        State(ServerState {
+            apt_repository,
+            apk_repository: MockApkRepositoryService::new(),
+            health_checker: MockHealthCheck,
+        })
+    }
+
+    #[tokio::test]
+    async fn should_return_not_found_when_nothing_is_published_for_packages_by_hash() {
+        let err = super::handler(unpublished(), params("amd64", "abc"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "hash not found");
+    }
+
+    #[tokio::test]
+    async fn should_return_not_found_when_nothing_is_published_for_translation_by_hash() {
+        let err = super::translation_handler(
+            unpublished(),
+            Path(super::TranslationByHashParams {
+                hash: "abc".to_string(),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status_code, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "hash not found");
+    }
+
     #[derive(Clone)]
     struct NoPgp;
 
@@ -431,8 +470,8 @@ mod tests {
         mock
     }
 
-    // Maps each path listed in a Release checksum section to its size and checksum.
-    fn listed(release: &str, section: &str) -> BTreeMap<String, (usize, String)> {
+    // The entries of a Release checksum section, in file order.
+    fn listed(release: &str, section: &str) -> Vec<(String, usize, String)> {
         release
             .split_once(section)
             .map(|(_, rest)| rest)
@@ -443,7 +482,7 @@ mod tests {
                 let mut parts = line.split_whitespace();
                 let checksum = parts.next().unwrap().to_string();
                 let size = parts.next().unwrap().parse().unwrap();
-                (parts.next().unwrap().to_string(), (size, checksum))
+                (parts.next().unwrap().to_string(), size, checksum)
             })
             .collect()
     }
@@ -459,12 +498,31 @@ mod tests {
         assert_eq!(response.status().as_u16(), 200, "{phase}: Release status");
         let release = response.text().await.unwrap();
 
-        let md5s = listed(&release, "MD5Sum:\n");
-        let sha256s = listed(&release, "SHA256:\n");
-        for (name, entries) in [("MD5Sum", &md5s), ("SHA256", &sha256s)] {
-            let paths: Vec<&str> = entries.keys().map(String::as_str).collect();
-            assert_eq!(paths, expected_paths, "{phase}: {name} listed indexes");
+        // Architecture order is not fixed, so compare sorted: a duplicate still fails.
+        let mut sections = Vec::new();
+        let mut orders = Vec::new();
+        for (name, header) in [("MD5Sum", "MD5Sum:\n"), ("SHA256", "SHA256:\n")] {
+            let entries = listed(&release, header);
+            let mut paths: Vec<&str> = entries.iter().map(|(path, _, _)| path.as_str()).collect();
+            orders.push(
+                paths
+                    .iter()
+                    .map(|path| path.to_string())
+                    .collect::<Vec<_>>(),
+            );
+            paths.sort_unstable();
+            assert_eq!(
+                paths, expected_paths,
+                "{phase}: {name} listed indexes, without duplicates"
+            );
+            let map: BTreeMap<String, (usize, String)> = entries
+                .into_iter()
+                .map(|(path, size, checksum)| (path, (size, checksum)))
+                .collect();
+            sections.push(map);
         }
+        assert_eq!(orders[0], orders[1], "{phase}: MD5Sum and SHA256 order");
+        let [md5s, sha256s] = <[_; 2]>::try_from(sections).unwrap();
 
         let client = reqwest::Client::new();
         for (path, (size, sha256)) in &sha256s {
@@ -494,19 +552,23 @@ mod tests {
                     *md5,
                     "{phase}: {path} {kind} md5"
                 );
-            }
 
-            let head = client.head(&url).send().await.unwrap();
-            assert_eq!(head.status().as_u16(), 200, "{phase}: {path} HEAD status");
-            let content_length = head
-                .headers()
-                .get("content-length")
-                .unwrap_or_else(|| panic!("{phase}: {path} HEAD has no content-length"));
-            assert_eq!(
-                content_length.to_str().unwrap().parse::<usize>().unwrap(),
-                *size,
-                "{phase}: {path} HEAD content-length"
-            );
+                let head = client.head(url).send().await.unwrap();
+                assert_eq!(
+                    head.status().as_u16(),
+                    200,
+                    "{phase}: {path} {kind} HEAD status"
+                );
+                let content_length = head
+                    .headers()
+                    .get("content-length")
+                    .unwrap_or_else(|| panic!("{phase}: {path} {kind} HEAD has no content-length"));
+                assert_eq!(
+                    content_length.to_str().unwrap().parse::<usize>().unwrap(),
+                    *size,
+                    "{phase}: {path} {kind} HEAD content-length"
+                );
+            }
         }
 
         assert_translation_by_hash(addr, phase).await;
