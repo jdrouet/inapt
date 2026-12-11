@@ -37,21 +37,31 @@ const DEBIAN_IMAGE: &str =
 const DEBIAN_TRIXIE_IMAGE: &str =
     "debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2";
 
+/// Settings for one inapt server container.
+#[derive(Default)]
+struct InaptServer<'a> {
+    network_name: &'a str,
+    test_name: &'a str,
+    repository: &'a str,
+    core_extra: &'a str,
+    github_extra: &'a str,
+    private_key_path: Option<&'a Path>,
+}
+
 /// Start the inapt container
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one distinct test input"
-)]
 async fn start_inapt_container(
     docker: &Docker,
-    network_name: &str,
-    test_name: &str,
-    repository: &str,
-    core_extra: &str,
-    github_extra: &str,
-    private_key_path: Option<&Path>,
+    server: InaptServer<'_>,
     config_dir: &mut Option<TempDir>,
 ) -> Result<String> {
+    let InaptServer {
+        network_name,
+        test_name,
+        repository,
+        core_extra,
+        github_extra,
+        private_key_path,
+    } = server;
     let project_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let public_key_path = project_root.join("resources/public-key.pem");
     let rsa_private_key_path = project_root.join("resources/test-rsa-private-key.pem");
@@ -151,21 +161,28 @@ async fn start_inapt_container(
     Ok(container.id)
 }
 
+/// Settings for one APT client container.
+struct AptClient<'a> {
+    network_name: &'a str,
+    inapt_hostname: &'a str,
+    dist: &'a str,
+    test_name: &'a str,
+    extra_checks: &'a str,
+    public_key_path: &'a Path,
+    image: &'a str,
+}
+
 /// Run apt-get update in a Debian container and verify it works
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each argument is one distinct test input"
-)]
-async fn run_apt_client_test(
-    docker: &Docker,
-    network_name: &str,
-    inapt_hostname: &str,
-    dist: &str,
-    test_name: &str,
-    extra_checks: &str,
-    public_key_path: &Path,
-    image: &str,
-) -> Result<()> {
+async fn run_apt_client_test(docker: &Docker, client: AptClient<'_>) -> Result<()> {
+    let AptClient {
+        network_name,
+        inapt_hostname,
+        dist,
+        test_name,
+        extra_checks,
+        public_key_path,
+        image,
+    } = client;
     let container_name = format!("inapt-e2e-client-{}", test_name);
 
     // Remove existing container if it exists
@@ -313,12 +330,13 @@ async fn test_apt_get_update_against_inapt_repository() {
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources");
         let container_id = start_inapt_container(
             &docker,
-            &net_id,
-            test_name,
-            "jdrouet/inapt",
-            "",
-            "",
-            Some(&resources.join("private-key.pem")),
+            InaptServer {
+                network_name: &net_id,
+                test_name,
+                repository: "jdrouet/inapt",
+                private_key_path: Some(&resources.join("private-key.pem")),
+                ..Default::default()
+            },
             &mut config_dir,
         )
         .await?;
@@ -330,13 +348,15 @@ async fn test_apt_get_update_against_inapt_repository() {
         // Run the APT client test
         run_apt_client_test(
             &docker,
-            &net_id,
-            &server_hostname,
-            "stable",
-            test_name,
-            "",
-            &resources.join("public-key.pem"),
-            DEBIAN_IMAGE,
+            AptClient {
+                network_name: &net_id,
+                inapt_hostname: &server_hostname,
+                dist: "stable",
+                test_name,
+                extra_checks: "",
+                public_key_path: &resources.join("public-key.pem"),
+                image: DEBIAN_IMAGE,
+            },
         )
         .await?;
 
@@ -377,12 +397,14 @@ async fn test_apt_get_update_against_custom_suite_and_codename() {
         let core_extra = format!("suite = \"{CUSTOM_SUITE}\"\ncodename = \"{CUSTOM_CODENAME}\"");
         let container_id = start_inapt_container(
             &docker,
-            &net_id,
-            test_name,
-            "jdrouet/inapt",
-            &core_extra,
-            "",
-            Some(&resources.join("private-key.pem")),
+            InaptServer {
+                network_name: &net_id,
+                test_name,
+                repository: "jdrouet/inapt",
+                core_extra: &core_extra,
+                private_key_path: Some(&resources.join("private-key.pem")),
+                ..Default::default()
+            },
             &mut config_dir,
         )
         .await?;
@@ -397,25 +419,29 @@ apt-get install -y -qq --no-install-recommends ca-certificates
 apt-get install -y -qq --no-install-recommends inapt"#;
         run_apt_client_test(
             &docker,
-            &net_id,
-            &server_hostname,
-            CUSTOM_SUITE,
-            test_name,
-            install_checks,
-            &resources.join("public-key.pem"),
-            DEBIAN_IMAGE,
+            AptClient {
+                network_name: &net_id,
+                inapt_hostname: &server_hostname,
+                dist: CUSTOM_SUITE,
+                test_name,
+                extra_checks: install_checks,
+                public_key_path: &resources.join("public-key.pem"),
+                image: DEBIAN_IMAGE,
+            },
         )
         .await?;
 
         run_apt_client_test(
             &docker,
-            &net_id,
-            &server_hostname,
-            CUSTOM_CODENAME,
-            test_name,
-            "",
-            &resources.join("public-key.pem"),
-            DEBIAN_IMAGE,
+            AptClient {
+                network_name: &net_id,
+                inapt_hostname: &server_hostname,
+                dist: CUSTOM_CODENAME,
+                test_name,
+                extra_checks: "",
+                public_key_path: &resources.join("public-key.pem"),
+                image: DEBIAN_IMAGE,
+            },
         )
         .await?;
 
@@ -452,12 +478,13 @@ async fn test_apt_get_update_with_by_hash() {
         let private_key = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/private-key.pem");
         let container_id = start_inapt_container(
             &docker,
-            &net_id,
-            test_name,
-            "jdrouet/inapt",
-            "",
-            "",
-            Some(&private_key),
+            InaptServer {
+                network_name: &net_id,
+                test_name,
+                repository: "jdrouet/inapt",
+                private_key_path: Some(&private_key),
+                ..Default::default()
+            },
             &mut config_dir,
         )
         .await?;
@@ -810,12 +837,14 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let container_id = start_inapt_container(
             &docker,
-            &net_id,
-            test_name,
-            "does-not/exist",
-            "",
-            "timeout = 10\nmax_retry = 0",
-            Some(&private_key),
+            InaptServer {
+                network_name: &net_id,
+                test_name,
+                repository: "does-not/exist",
+                github_extra: "timeout = 10\nmax_retry = 0",
+                private_key_path: Some(&private_key),
+                ..Default::default()
+            },
             &mut config_dir,
         )
         .await?;
@@ -826,13 +855,15 @@ async fn test_apt_get_update_against_fresh_install_with_failing_repository() {
         let checks = empty_release_checks(&server_hostname);
         run_apt_client_test(
             &docker,
-            &net_id,
-            &server_hostname,
-            "stable",
-            test_name,
-            &checks,
-            &public_key,
-            DEBIAN_IMAGE,
+            AptClient {
+                network_name: &net_id,
+                inapt_hostname: &server_hostname,
+                dist: "stable",
+                test_name,
+                extra_checks: &checks,
+                public_key_path: &public_key,
+                image: DEBIAN_IMAGE,
+            },
         )
         .await?;
 
@@ -887,12 +918,14 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
         let server_hostname = format!("inapt-e2e-server-{}", test_name);
         let container_id = start_inapt_container(
             &docker,
-            &net_id,
-            test_name,
-            "does-not/exist",
-            "",
-            "timeout = 10\nmax_retry = 0",
-            None,
+            InaptServer {
+                network_name: &net_id,
+                test_name,
+                repository: "does-not/exist",
+                github_extra: "timeout = 10\nmax_retry = 0",
+                private_key_path: None,
+                ..Default::default()
+            },
             &mut config_dir,
         )
         .await?;
@@ -914,13 +947,15 @@ async fn run_server_generated_key_test(image: &str, name: &str, checks: fn(&str)
         let checks = checks(&server_hostname);
         run_apt_client_test(
             &docker,
-            &net_id,
-            &server_hostname,
-            "stable",
-            test_name,
-            &checks,
-            &public_key_path,
-            image,
+            AptClient {
+                network_name: &net_id,
+                inapt_hostname: &server_hostname,
+                dist: "stable",
+                test_name,
+                extra_checks: &checks,
+                public_key_path: &public_key_path,
+                image,
+            },
         )
         .await?;
 
