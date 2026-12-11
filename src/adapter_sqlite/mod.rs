@@ -1821,6 +1821,7 @@ pub(crate) mod tests {
     // A release mixing a gone asset and a temporary failure is re-downloaded until it is scanned.
     #[tokio::test]
     async fn should_skip_gone_deb_asset_and_mark_release_scanned() {
+        let logs = crate::tracing::testing::capture_logs();
         let storage = create_test_storage().await;
         let repos = vec!["owner/repo".to_string()];
         let extractor = || {
@@ -1833,23 +1834,42 @@ pub(crate) mod tests {
         };
 
         let mut svc = restart_service(&storage, repos.clone());
-        svc.package_source = deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]);
+        svc.package_source = deb_gone_source(&[
+            (100, Fetch::Gone),
+            (101, Fetch::Fails),
+            (200, Fetch::Healthy),
+        ]);
+        svc.deb_extractor = extractor();
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
         );
+        let text = logs.text();
         assert!(
-            scanned_release_ids(&storage, ReleaseKind::Deb)
-                .await
-                .is_empty()
+            text.contains(
+                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101_1.0.0_amd64.deb"
+            ),
+            "{text}"
         );
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![2]
+        );
+        let served = String::from_utf8(
+            svc.snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .packages("amd64")
+                .unwrap()
+                .plain
+                .clone(),
+        )
+        .unwrap();
+        assert!(served.contains("Package: pkg-200\n"));
 
         let mut svc = restart_service(&storage, repos.clone());
-        svc.package_source = deb_gone_source(&[
-            (100, Fetch::Gone),
-            (101, Fetch::Healthy),
-            (200, Fetch::Healthy),
-        ]);
+        svc.package_source = deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Healthy)]);
         svc.deb_extractor = extractor();
         svc.synchronize()
             .await
@@ -1950,23 +1970,55 @@ pub(crate) mod tests {
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 2);
     }
 
-    // A temporary failure next to a gone asset must fail the sync and keep the release unscanned.
+    // A temporary failure fails the sync and leaves its release unscanned,
+    // but the other release is stored and served.
     #[tokio::test]
-    async fn should_fail_apk_sync_and_keep_release_unscanned_when_asset_gone_and_other_fails() {
+    async fn should_store_other_apk_release_and_keep_failing_release_unscanned() {
+        use crate::domain::prelude::ApkRepositoryReader;
+
+        let logs = crate::tracing::testing::capture_logs();
         let storage = create_test_storage().await;
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().returning(|path| {
+            let id = id_of(path);
+            Box::pin(async move { Ok(gone_test_apk(id, 0).metadata) })
+        });
         let svc = apk_service(
             &storage,
-            apk_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]),
-            MockApkMetadataExtractor::new(),
+            apk_gone_source(&[
+                (100, Fetch::Gone),
+                (101, Fetch::Fails),
+                (200, Fetch::Healthy),
+            ]),
+            extractor,
         );
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
         );
+        let text = logs.text();
         assert!(
-            scanned_release_ids(&storage, ReleaseKind::Apk)
+            text.contains(
+                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101-1.0.0-r0.apk"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![2]
+        );
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(101)
                 .await
-                .is_empty()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            svc.apk_package("x86_64", "pkg-200-1.0.0-r0.apk")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
