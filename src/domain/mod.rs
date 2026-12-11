@@ -33,26 +33,67 @@ pub(crate) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
+/// Records a download failure and decides whether to give up on the asset. Returns `true`
+/// once the release has been failing for `give_up_after`, so the caller publishes without it.
+async fn give_up_on_failure<C: prelude::Clock>(
+    tracker: &impl prelude::ReleaseTracker,
+    kind: prelude::ReleaseKind,
+    release: &prelude::ReleaseIdentifier,
+    asset: &str,
+    err: &anyhow::Error,
+    give_up_after: std::time::Duration,
+) -> anyhow::Result<bool> {
+    let now = C::now();
+    let first_failed_at = tracker.record_failure(kind, release, now).await?;
+    let failing_for = (now - first_failed_at).to_std().unwrap_or_default();
+    if failing_for < give_up_after {
+        tracing::warn!(
+            repo.owner = %release.repo_owner,
+            repo.name = %release.repo_name,
+            release_id = release.release_id,
+            asset = %asset,
+            error = ?err,
+            "unable to download asset, leaving release unscanned"
+        );
+        return Ok(false);
+    }
+    tracing::error!(
+        repo.owner = %release.repo_owner,
+        repo.name = %release.repo_name,
+        release_id = release.release_id,
+        asset = %asset,
+        failing_for_secs = failing_for.as_secs(),
+        error = %format_args!("{err:#}"),
+        "giving up on asset, publishing release without it"
+    );
+    Ok(true)
+}
+
 /// Core domain service for synchronizing APK packages from GitHub
 /// and serving signed APKINDEX repositories.
 #[derive(Clone, Debug)]
-pub struct ApkRepositoryService<PS, AE, RSA, RT, APKS> {
+pub struct ApkRepositoryService<C, PS, AE, RSA, RT, APKS> {
     pub config: Arc<Config>,
+    pub clock: PhantomData<C>,
     pub package_source: PS,
     pub apk_extractor: AE,
     pub rsa_signer: RSA,
     pub release_tracker: RT,
     pub apk_package_store: APKS,
+    pub give_up_after: std::time::Duration,
 }
 
-impl<PS, AE, RSA, RT, APKS> ApkRepositoryService<PS, AE, RSA, RT, APKS>
+impl<C, PS, AE, RSA, RT, APKS> ApkRepositoryService<C, PS, AE, RSA, RT, APKS>
 where
+    C: prelude::Clock,
     PS: prelude::PackageSource,
     AE: prelude::ApkMetadataExtractor,
     RSA: prelude::RsaSigner,
     RT: prelude::ReleaseTracker,
     APKS: prelude::ApkPackageStore,
 {
+    /// Downloads and reads an asset. `Err` means only that the download failed, so the
+    /// caller leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
         fields(
@@ -65,14 +106,6 @@ where
         &self,
         asset: entity::ApkAsset,
     ) -> anyhow::Result<Option<entity::ApkPackage>> {
-        if let Some(package) = self
-            .apk_package_store
-            .find_apk_package_by_asset_id(asset.asset_id)
-            .await?
-        {
-            tracing::debug!("apk package already known, using cached value");
-            return Ok(Some(package));
-        }
         let Some(apk_file) = self
             .package_source
             .fetch_apk(&asset)
@@ -97,8 +130,9 @@ where
         }
     }
 
+    /// `Err` aborts the repository. `Ok` holds one download error per release left unscanned.
     #[tracing::instrument(skip(self))]
-    async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<()> {
+    async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<Vec<anyhow::Error>> {
         tracing::info!("streaming apk releases for incremental sync");
         let releases = self
             .package_source
@@ -106,7 +140,7 @@ where
             .await?;
 
         if releases.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let release_identifiers: Vec<prelude::ReleaseIdentifier> = releases
@@ -130,7 +164,7 @@ where
 
         if unscanned_releases.is_empty() {
             tracing::debug!("all apk releases already scanned, nothing to do");
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         tracing::info!(
@@ -138,48 +172,79 @@ where
             "processing unscanned apk releases"
         );
 
-        let releases_to_mark: Vec<prelude::ReleaseIdentifier> = unscanned_releases
-            .iter()
-            .map(|r| prelude::ReleaseIdentifier {
-                repo_owner: r.repo_owner.clone(),
-                repo_name: r.repo_name.clone(),
-                release_id: r.release_id,
-            })
-            .collect();
-
+        let mut releases_to_mark = Vec::new();
         let mut packages_to_insert = Vec::new();
-        for release in unscanned_releases {
+        let mut failures = Vec::new();
+        'releases: for release in unscanned_releases {
             tracing::info!(
                 release_id = release.release_id,
                 assets = release.assets.len(),
                 "processing apk release"
             );
 
+            let id = prelude::ReleaseIdentifier {
+                repo_owner: release.repo_owner,
+                repo_name: release.repo_name,
+                release_id: release.release_id,
+            };
+            let mut release_packages = Vec::new();
             for asset in release.assets {
-                if let Some(package) = self.handle_apk_package(asset).await? {
-                    if RESERVED_APK_ARCHITECTURES.contains(&package.metadata.architecture.as_str())
-                    {
-                        tracing::warn!(
-                            repo.owner = %package.asset.repo_owner,
-                            repo.name = %package.asset.repo_name,
-                            release_id = package.asset.release_id,
-                            asset = %package.asset.filename,
-                            architecture = %package.metadata.architecture,
-                            "apk architecture collides with an APT path, skipping it"
-                        );
-                        continue;
+                let filename = asset.filename.clone();
+                let cached = self
+                    .apk_package_store
+                    .find_apk_package_by_asset_id(asset.asset_id)
+                    .await?;
+                let package = if let Some(package) = cached {
+                    tracing::debug!(asset = %filename, "apk package already known, using cached value");
+                    package
+                } else {
+                    match self.handle_apk_package(asset).await {
+                        Ok(Some(package)) => package,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            if give_up_on_failure::<C>(
+                                &self.release_tracker,
+                                prelude::ReleaseKind::Apk,
+                                &id,
+                                &filename,
+                                &err,
+                                self.give_up_after,
+                            )
+                            .await?
+                            {
+                                continue;
+                            }
+                            failures.push(err);
+                            continue 'releases;
+                        }
                     }
-                    packages_to_insert.push(package);
+                };
+                if RESERVED_APK_ARCHITECTURES.contains(&package.metadata.architecture.as_str()) {
+                    tracing::warn!(
+                        repo.owner = %package.asset.repo_owner,
+                        repo.name = %package.asset.repo_name,
+                        release_id = package.asset.release_id,
+                        asset = %package.asset.filename,
+                        architecture = %package.metadata.architecture,
+                        "apk architecture collides with an APT path, skipping it"
+                    );
+                    continue;
                 }
+                release_packages.push(package);
             }
+            releases_to_mark.push(id);
+            packages_to_insert.extend(release_packages);
         }
 
-        // Mark only after every asset is fetched so a failed download is retried.
-        self.apk_package_store
-            .insert_scanned_apk_packages(&releases_to_mark, &packages_to_insert)
-            .await?;
+        // Mark only releases whose failing assets were all given up on (or none failed),
+        // so a release still within the limit is retried next sync.
+        if !releases_to_mark.is_empty() {
+            self.apk_package_store
+                .insert_scanned_apk_packages(&releases_to_mark, &packages_to_insert)
+                .await?;
+        }
 
-        Ok(())
+        Ok(failures)
     }
 
     fn build_apkindex_tar_gz(
@@ -216,9 +281,10 @@ where
     }
 }
 
-impl<PS, AE, RSA, RT, APKS> prelude::ApkRepositoryWriter
-    for ApkRepositoryService<PS, AE, RSA, RT, APKS>
+impl<C, PS, AE, RSA, RT, APKS> prelude::ApkRepositoryWriter
+    for ApkRepositoryService<C, PS, AE, RSA, RT, APKS>
 where
+    C: prelude::Clock,
     PS: prelude::PackageSource,
     AE: prelude::ApkMetadataExtractor,
     RSA: prelude::RsaSigner,
@@ -229,8 +295,11 @@ where
     async fn synchronize(&self) -> anyhow::Result<()> {
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
-            if let Err(err) = self.synchronize_apk_repo(repo.as_str()).await {
-                errors.push(format!("{repo}: {err:#}"));
+            match self.synchronize_apk_repo(repo.as_str()).await {
+                Ok(failures) => {
+                    errors.extend(failures.iter().map(|err| format!("{repo}: {err:#}")));
+                }
+                Err(err) => errors.push(format!("{repo}: {err:#}")),
             }
         }
 
@@ -245,9 +314,10 @@ where
     }
 }
 
-impl<PS, AE, RSA, RT, APKS> prelude::ApkRepositoryReader
-    for ApkRepositoryService<PS, AE, RSA, RT, APKS>
+impl<C, PS, AE, RSA, RT, APKS> prelude::ApkRepositoryReader
+    for ApkRepositoryService<C, PS, AE, RSA, RT, APKS>
 where
+    C: prelude::Clock,
     PS: prelude::PackageSource,
     AE: prelude::ApkMetadataExtractor,
     RSA: prelude::RsaSigner,
@@ -340,6 +410,7 @@ pub struct AptRepositoryService<C, PS, RS, DE, PGP, RT, PKS> {
     pub pgp_cipher: PGP,
     pub release_tracker: RT,
     pub package_store: PKS,
+    pub give_up_after: std::time::Duration,
     /// The release served to readers. Set only after the release is saved. Rebuilds have a
     /// single writer: startup finishes before the worker starts, and the worker syncs serially.
     pub snapshot: Arc<tokio::sync::RwLock<Option<Arc<entity::ReleaseSnapshot>>>>,
@@ -390,6 +461,8 @@ where
     RT: prelude::ReleaseTracker,
     PKS: prelude::PackageStore,
 {
+    /// `Err` means only that the download failed, since the store lookup returns no error, so
+    /// the caller leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
         fields(
@@ -458,8 +531,9 @@ where
         Ok(())
     }
 
+    /// `Err` aborts the repository. `Ok` holds one download error per release left unscanned.
     #[tracing::instrument(skip(self))]
-    async fn synchronize_repo(&self, repo: &str) -> anyhow::Result<()> {
+    async fn synchronize_repo(&self, repo: &str) -> anyhow::Result<Vec<anyhow::Error>> {
         tracing::info!("streaming releases for incremental sync");
         let releases = self
             .package_source
@@ -467,7 +541,7 @@ where
             .await?;
 
         if releases.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         // Collect all release identifiers for batch filtering
@@ -494,7 +568,7 @@ where
 
         if unscanned_releases.is_empty() {
             tracing::debug!("all releases already scanned, nothing to do");
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         tracing::info!(
@@ -502,38 +576,58 @@ where
             "processing unscanned releases"
         );
 
-        // Collect identifiers for releases we're about to process
-        let releases_to_mark: Vec<prelude::ReleaseIdentifier> = unscanned_releases
-            .iter()
-            .map(|r| prelude::ReleaseIdentifier {
-                repo_owner: r.repo_owner.clone(),
-                repo_name: r.repo_name.clone(),
-                release_id: r.release_id,
-            })
-            .collect();
-
-        // Process all assets and collect packages
+        let mut releases_to_mark = Vec::new();
         let mut packages_to_insert = Vec::new();
-        for release in unscanned_releases {
+        let mut failures = Vec::new();
+        'releases: for release in unscanned_releases {
             tracing::info!(
                 release_id = release.release_id,
                 assets = release.assets.len(),
                 "processing release"
             );
 
+            let id = prelude::ReleaseIdentifier {
+                repo_owner: release.repo_owner,
+                repo_name: release.repo_name,
+                release_id: release.release_id,
+            };
+            let mut release_packages = Vec::new();
             for asset in release.assets {
-                if let Some(package) = self.handle_package(asset).await? {
-                    packages_to_insert.push(package);
+                let filename = asset.filename.clone();
+                match self.handle_package(asset).await {
+                    Ok(Some(package)) => release_packages.push(package),
+                    Ok(None) => {}
+                    Err(err) => {
+                        if give_up_on_failure::<C>(
+                            &self.release_tracker,
+                            prelude::ReleaseKind::Deb,
+                            &id,
+                            &filename,
+                            &err,
+                            self.give_up_after,
+                        )
+                        .await?
+                        {
+                            continue;
+                        }
+                        failures.push(err);
+                        continue 'releases;
+                    }
                 }
             }
+            releases_to_mark.push(id);
+            packages_to_insert.extend(release_packages);
         }
 
-        // Mark only after every asset is fetched so a failed download is retried.
-        self.package_store
-            .insert_scanned_packages(&releases_to_mark, &packages_to_insert)
-            .await?;
+        // Mark only releases whose failing assets were all given up on (or none failed),
+        // so a release still within the limit is retried next sync.
+        if !releases_to_mark.is_empty() {
+            self.package_store
+                .insert_scanned_packages(&releases_to_mark, &packages_to_insert)
+                .await?;
+        }
 
-        Ok(())
+        Ok(failures)
     }
 }
 
@@ -552,16 +646,23 @@ where
     async fn synchronize(&self) -> anyhow::Result<()> {
         // Sync all repos incrementally
         let mut errors = Vec::with_capacity(self.config.repositories.len());
+        let mut aborted = 0;
         for repo in self.config.repositories.iter() {
-            if let Err(err) = self.synchronize_repo(repo.as_str()).await {
-                // The repository is prefixed only here, not by the failing call.
-                errors.push(format!("{repo}: {err:#}"));
+            // The repository is prefixed only here, not by the failing call.
+            match self.synchronize_repo(repo.as_str()).await {
+                Ok(failures) => {
+                    errors.extend(failures.iter().map(|err| format!("{repo}: {err:#}")));
+                }
+                Err(err) => {
+                    aborted += 1;
+                    errors.push(format!("{repo}: {err:#}"));
+                }
             }
         }
 
-        // When every repo fails the published release is still current, unless none is stored:
+        // When every repo aborts the published release is still current, unless none is stored:
         // that is a fresh install, so publish the empty one. A failed lookup keeps it too.
-        let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
+        let all_failed = aborted > 0 && aborted == self.config.repositories.len();
         let rebuild = if all_failed {
             match self.release_storage.has_release().await {
                 Ok(has) => !has,
@@ -692,6 +793,8 @@ mod tests {
         let config: Config = toml::from_str("suite = \"Stable\"").unwrap();
         assert_eq!(config.suite, "Stable");
     }
+
+    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
 
     struct UniqueClock;
 
@@ -1149,6 +1252,7 @@ SHA256:
         let mut service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: mock_deb_extractor,
@@ -1198,6 +1302,7 @@ SHA256:
         AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage,
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -1348,6 +1453,7 @@ SHA256:
         let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -1387,6 +1493,7 @@ SHA256:
         let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: MockReleaseStore::new(),
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -1403,6 +1510,321 @@ SHA256:
             err,
             "synchronization failed: owner/bad: rate limited; release rebuild: db down"
         );
+    }
+
+    #[tokio::test]
+    async fn should_store_other_releases_and_retry_when_one_release_download_fails() {
+        use crate::domain::entity::ReleaseWithAssets;
+        use crate::domain::prelude::AptRepositoryReader;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let config =
+            Arc::new(toml::from_str::<Config>(r#"repositories = ["owner/repo"]"#).unwrap());
+        let scanned = Arc::new(Mutex::new(HashSet::<u64>::new()));
+        let stored = Arc::new(Mutex::new(Vec::<Package>::new()));
+        let fail_once = Arc::new(AtomicBool::new(true));
+
+        let deb_asset = |release_id: u64, asset_id: u64, version: &str| DebAsset {
+            repo_owner: "owner".to_string(),
+            repo_name: "repo".to_string(),
+            release_id,
+            asset_id,
+            filename: format!("pkg_{version}_amd64.deb"),
+            url: format!("http://example.com/pkg_{version}_amd64.deb"),
+            size: 1,
+            sha256: None,
+        };
+        let releases = vec![
+            ReleaseWithAssets {
+                release_id: 1,
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                assets: vec![deb_asset(1, 100, "1.0.0")],
+            },
+            ReleaseWithAssets {
+                release_id: 2,
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                assets: vec![deb_asset(2, 200, "2.0.0")],
+            },
+        ];
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_releases_with_assets()
+            .returning(move |_repo| {
+                let releases = releases.clone();
+                Box::pin(async move { Ok(releases) })
+            });
+        mock_package_source
+            .expect_fetch_deb()
+            .returning(move |asset| {
+                let result = if asset.asset_id == 100 && fail_once.swap(false, Ordering::SeqCst) {
+                    Err(anyhow::anyhow!("downloaded 3 bytes, expected 1"))
+                } else {
+                    Ok(Some(temp_file::with_contents(asset.filename.as_bytes())))
+                };
+                Box::pin(async move { result })
+            });
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        let tracker_scanned = scanned.clone();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(move |_, _| {
+                let scanned = tracker_scanned.lock().unwrap().clone();
+                Box::pin(async move { Ok(scanned) })
+            });
+
+        mock_release_tracker
+            .expect_record_failure()
+            .withf(|kind, release, now| {
+                *kind == prelude::ReleaseKind::Deb
+                    && release.release_id == 1
+                    && *now == <UniqueClock as prelude::Clock>::now()
+            })
+            .returning(|_, _, now| Box::pin(async move { Ok(now) }));
+
+        let mut mock_package_store = MockPackageStore::new();
+        mock_package_store
+            .expect_find_package_by_asset_id()
+            .returning(|_| Box::pin(async { None }));
+        let insert_scanned = scanned.clone();
+        let insert_stored = stored.clone();
+        mock_package_store
+            .expect_insert_scanned_packages()
+            .returning(move |releases, packages| {
+                insert_scanned
+                    .lock()
+                    .unwrap()
+                    .extend(releases.iter().map(|r| r.release_id));
+                insert_stored.lock().unwrap().extend(packages.to_vec());
+                Box::pin(async { Ok(()) })
+            });
+        let list_stored = stored.clone();
+        mock_package_store
+            .expect_list_all_packages()
+            .returning(move || {
+                let packages = list_stored.lock().unwrap().clone();
+                Box::pin(async move { Ok(packages) })
+            });
+
+        let mut mock_deb_extractor = MockDebMetadataExtractor::new();
+        mock_deb_extractor
+            .expect_extract_metadata()
+            .returning(|path| {
+                let filename = std::fs::read_to_string(path).unwrap();
+                let version = filename.split('_').nth(1).unwrap().to_string();
+                Box::pin(async move {
+                    Ok(PackageMetadata {
+                        control: PackageControl {
+                            package: "pkg".to_string(),
+                            version,
+                            section: None,
+                            priority: "optional".to_string(),
+                            architecture: "amd64".to_string(),
+                            maintainer: "Tester <test@example.com>".to_string(),
+                            description: vec!["A test package".to_string()],
+                            others: HashMap::new(),
+                        },
+                        file: FileMetadata {
+                            size: 1,
+                            sha256: "sha".to_string(),
+                        },
+                    })
+                })
+            });
+
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_has_release()
+            .returning(|| Box::pin(async { Ok(true) }));
+        mock_release_store
+            .expect_insert_release()
+            .returning(|_| Box::pin(async { Ok(()) }));
+
+        let service = AptRepositoryService {
+            config,
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
+            package_source: mock_package_source,
+            release_storage: mock_release_store,
+            deb_extractor: mock_deb_extractor,
+            pgp_cipher: MockPGPCipher::signing(),
+            release_tracker: mock_release_tracker,
+            package_store: mock_package_store,
+            snapshot: Default::default(),
+        };
+
+        let err = AptRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "synchronization failed: owner/repo: unable to download pkg_1.0.0_amd64.deb: downloaded 3 bytes, expected 1"
+        );
+        assert_eq!(*scanned.lock().unwrap(), HashSet::from([2]));
+        assert!(
+            service
+                .package("pkg", "pkg_2.0.0_amd64.deb")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            service
+                .package("pkg", "pkg_1.0.0_amd64.deb")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        AptRepositoryWriter::synchronize(&service).await.unwrap();
+        assert_eq!(*scanned.lock().unwrap(), HashSet::from([1, 2]));
+        for filename in ["pkg_1.0.0_amd64.deb", "pkg_2.0.0_amd64.deb"] {
+            assert!(service.package("pkg", filename).await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn should_give_up_on_release_only_once_failing_for_the_limit() {
+        use crate::domain::entity::ReleaseWithAssets;
+        use std::collections::HashSet;
+        use std::sync::Mutex;
+
+        let now = <UniqueClock as prelude::Clock>::now();
+        let limit = chrono::Duration::from_std(GIVE_UP_AFTER).unwrap();
+        let below = now - limit + chrono::Duration::seconds(1);
+        let at_limit = now - limit;
+
+        for (first_failed_at, gives_up) in [(below, false), (at_limit, true)] {
+            let logs = crate::tracing::testing::capture_logs();
+            let scanned = Arc::new(Mutex::new(HashSet::<u64>::new()));
+            let deb_asset = |release_id: u64, asset_id: u64, name: &str| DebAsset {
+                repo_owner: "owner".to_string(),
+                repo_name: "repo".to_string(),
+                release_id,
+                asset_id,
+                filename: format!("{name}_1.0.0_amd64.deb"),
+                url: "http://example.com/pkg.deb".to_string(),
+                size: 1,
+                sha256: None,
+            };
+            let releases = vec![
+                ReleaseWithAssets {
+                    release_id: 1,
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    assets: vec![deb_asset(1, 100, "pkg")],
+                },
+                ReleaseWithAssets {
+                    release_id: 2,
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    assets: vec![deb_asset(2, 200, "other")],
+                },
+            ];
+
+            let mut source = MockPackageSource::new();
+            source
+                .expect_stream_releases_with_assets()
+                .returning(move |_| {
+                    let releases = releases.clone();
+                    Box::pin(async move { Ok(releases) })
+                });
+            source.expect_fetch_deb().returning(|asset| {
+                let result = if asset.asset_id == 100 {
+                    Err(anyhow::anyhow!("downloaded 3 bytes, expected 1"))
+                } else {
+                    Ok(Some(temp_file::with_contents(asset.filename.as_bytes())))
+                };
+                Box::pin(async move { result })
+            });
+
+            let mut tracker = MockReleaseTracker::new();
+            tracker
+                .expect_filter_scanned_releases()
+                .returning(|_, _| Box::pin(async { Ok(HashSet::new()) }));
+            tracker
+                .expect_record_failure()
+                .withf(move |kind, release, at| {
+                    *kind == prelude::ReleaseKind::Deb && release.release_id == 1 && *at == now
+                })
+                .returning(move |_, _, _| Box::pin(async move { Ok(first_failed_at) }));
+
+            let mut store = MockPackageStore::new();
+            store
+                .expect_find_package_by_asset_id()
+                .returning(|_| Box::pin(async { None }));
+            let insert_scanned = scanned.clone();
+            store
+                .expect_insert_scanned_packages()
+                .returning(move |releases, _| {
+                    insert_scanned
+                        .lock()
+                        .unwrap()
+                        .extend(releases.iter().map(|r| r.release_id));
+                    Box::pin(async { Ok(()) })
+                });
+            store
+                .expect_list_all_packages()
+                .returning(|| Box::pin(async { Ok(vec![]) }));
+
+            let mut extractor = MockDebMetadataExtractor::new();
+            extractor.expect_extract_metadata().returning(|_| {
+                let metadata = test_package("other", "1.0.0", "amd64", "d").metadata;
+                Box::pin(async move { Ok(metadata) })
+            });
+
+            let mut release_store = MockReleaseStore::new();
+            release_store
+                .expect_has_release()
+                .returning(|| Box::pin(async { Ok(true) }));
+            release_store
+                .expect_insert_release()
+                .returning(|_| Box::pin(async { Ok(()) }));
+
+            let service = AptRepositoryService {
+                config: Arc::new(
+                    toml::from_str::<Config>(r#"repositories = ["owner/repo"]"#).unwrap(),
+                ),
+                clock: PhantomData::<UniqueClock>,
+                give_up_after: GIVE_UP_AFTER,
+                package_source: source,
+                release_storage: release_store,
+                deb_extractor: extractor,
+                pgp_cipher: MockPGPCipher::signing(),
+                release_tracker: tracker,
+                package_store: store,
+                snapshot: Default::default(),
+            };
+
+            let result = AptRepositoryWriter::synchronize(&service).await;
+
+            let text = logs.text();
+            let errors: Vec<_> = text.lines().filter(|l| l.contains(" ERROR ")).collect();
+            if gives_up {
+                result.unwrap();
+                assert_eq!(*scanned.lock().unwrap(), HashSet::from([1, 2]));
+                assert_eq!(errors.len(), 1, "{text}");
+                assert!(
+                    errors[0].ends_with(
+                        "giving up on asset, publishing release without it repo.owner=owner repo.name=repo release_id=1 asset=pkg_1.0.0_amd64.deb failing_for_secs=604800 error=unable to download pkg_1.0.0_amd64.deb: downloaded 3 bytes, expected 1"
+                    ),
+                    "{text}"
+                );
+            } else {
+                result.unwrap_err();
+                assert_eq!(*scanned.lock().unwrap(), HashSet::from([2]));
+                assert!(errors.is_empty(), "{text}");
+                assert!(
+                    text.contains("unable to download asset, leaving release unscanned"),
+                    "{text}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1426,6 +1848,7 @@ SHA256:
         let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -1565,6 +1988,7 @@ SHA256:
         let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: mock_deb_extractor,
@@ -1653,6 +2077,7 @@ SHA256:
         let service = AptRepositoryService {
             config,
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -1741,6 +2166,7 @@ SHA256:
         AptRepositoryService {
             config: test_config(),
             clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             package_source: MockPackageSource::new(),
             release_storage,
             deb_extractor: MockDebMetadataExtractor::new(),
@@ -2119,6 +2545,8 @@ SHA256:
             .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: mock_package_source,
             apk_extractor: mock_apk_extractor,
@@ -2234,6 +2662,8 @@ SHA256:
             .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config: apk_reserved_arch_config(),
             package_source: mock_package_source,
             apk_extractor: mock_apk_extractor,
@@ -2291,6 +2721,8 @@ SHA256:
             .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config: apk_reserved_arch_config(),
             package_source: mock_package_source,
             apk_extractor: MockApkMetadataExtractor::new(),
@@ -2412,6 +2844,8 @@ SHA256:
             .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: mock_package_source,
             apk_extractor: mock_apk_extractor,
@@ -2422,6 +2856,60 @@ SHA256:
 
         let result = ApkRepositoryWriter::synchronize(&service).await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_abort_apk_repository_when_package_lookup_fails() {
+        use crate::domain::entity::ApkReleaseWithAssets;
+        use crate::domain::prelude::{
+            ApkRepositoryWriter, MockApkMetadataExtractor, MockApkPackageStore, MockPackageSource,
+            MockReleaseTracker, MockRsaSigner,
+        };
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_repo| {
+                Box::pin(async {
+                    Ok(vec![ApkReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".to_string(),
+                        repo_name: "apkrepo".to_string(),
+                        assets: vec![apk_test_asset(10)],
+                    }])
+                })
+            });
+        mock_package_source.expect_fetch_apk().times(0);
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
+
+        let mut mock_apk_store = MockApkPackageStore::new();
+        mock_apk_store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("db gone")) }));
+        mock_apk_store.expect_insert_scanned_apk_packages().times(0);
+
+        let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
+            config: apk_reserved_arch_config(),
+            package_source: mock_package_source,
+            apk_extractor: MockApkMetadataExtractor::new(),
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: mock_release_tracker,
+            apk_package_store: mock_apk_store,
+        };
+
+        let err = ApkRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "apk synchronization failed: owner/apkrepo: db gone"
+        );
     }
 
     #[tokio::test]
@@ -2517,6 +3005,8 @@ SHA256:
             .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: mock_package_source,
             apk_extractor: mock_apk_extractor,
@@ -2559,6 +3049,8 @@ SHA256:
             });
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: mock_package_source,
             apk_extractor: MockApkMetadataExtractor::new(),
@@ -2673,6 +3165,8 @@ SHA256:
             .return_const("test.rsa.pub".to_string());
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: MockPackageSource::new(),
             apk_extractor: MockApkMetadataExtractor::new(),
@@ -2805,6 +3299,8 @@ SHA256:
         });
 
         let service = ApkRepositoryService {
+            clock: PhantomData::<UniqueClock>,
+            give_up_after: GIVE_UP_AFTER,
             config,
             package_source: MockPackageSource::new(),
             apk_extractor: MockApkMetadataExtractor::new(),

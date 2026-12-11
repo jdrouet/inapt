@@ -9,22 +9,38 @@ pub struct Config {
         deserialize_with = "positive_interval"
     )]
     pub(crate) interval: u64,
+    #[serde(
+        default = "Config::default_give_up_after",
+        deserialize_with = "positive_give_up_after"
+    )]
+    pub(crate) give_up_after: u64,
+}
+
+fn positive<'de, D: serde::Deserializer<'de>>(deserializer: D, key: &str) -> Result<u64, D::Error> {
+    let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(serde::de::Error::custom(format!(
+            "worker.{key} must be greater than 0"
+        )));
+    }
+    Ok(value)
 }
 
 fn positive_interval<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let interval = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-    if interval == 0 {
-        return Err(serde::de::Error::custom(
-            "worker.interval must be greater than 0",
-        ));
-    }
-    Ok(interval)
+    positive(deserializer, "interval")
+}
+
+fn positive_give_up_after<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u64, D::Error> {
+    positive(deserializer, "give_up_after")
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             interval: Self::default_interval(),
+            give_up_after: Self::default_give_up_after(),
         }
     }
 }
@@ -32,6 +48,10 @@ impl Default for Config {
 impl Config {
     pub const fn default_interval() -> u64 {
         60 * 60 * 12 // 12h
+    }
+
+    pub const fn default_give_up_after() -> u64 {
+        60 * 60 * 24 * 7 // 7d
     }
 
     pub fn builder<AR, APK>(self) -> WorkerBuilder<AR, APK> {

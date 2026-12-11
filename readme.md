@@ -90,6 +90,7 @@ path = "inapt.db"
 
 [worker]
 interval = 3600  # Sync every hour (default: 43200 = 12 hours)
+give_up_after = 604800  # Publish a release without its failing asset 7 days after its first download failure (default)
 ```
 
 ### 3. Run
@@ -182,6 +183,7 @@ You can leave out the `core`, `github`, `http_server` and `worker` sections to u
 | `rsa_signer` | `key_name` | Key file name that clients store under `/etc/apk/keys/` | `inapt.rsa.pub` |
 | `sqlite` | `path` | SQLite database path | required |
 | `worker` | `interval` | Sync interval (seconds), must be greater than 0 | `43200` (12h) |
+| `worker` | `give_up_after` | Seconds a release is retried after its first recorded download failure; after that it is published without the failing asset. Must be greater than 0 | `604800` (7d) |
 
 Send `SIGHUP` to the process to trigger a synchronization immediately (`kill -HUP <pid>`,
 or `docker kill --signal=HUP <container>`). The periodic interval restarts from that point.

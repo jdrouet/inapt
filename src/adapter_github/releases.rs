@@ -150,6 +150,8 @@ mod tests {
     use crate::domain::prelude::PackageSource;
     use crate::tracing::testing::capture_logs;
 
+    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
+
     async fn client_for(app: Router) -> crate::adapter_github::Client {
         client_with_retries(app, 0).await
     }
@@ -467,11 +469,13 @@ mod tests {
     ) -> impl crate::domain::prelude::ApkRepositoryWriter {
         crate::domain::ApkRepositoryService {
             config: bad_repo_config(),
+            clock: std::marker::PhantomData::<chrono::Utc>,
             package_source: client,
             apk_extractor: crate::domain::prelude::MockApkMetadataExtractor::new(),
             rsa_signer: crate::domain::prelude::MockRsaSigner::new(),
             release_tracker: tracker,
             apk_package_store: store,
+            give_up_after: GIVE_UP_AFTER,
         }
     }
 
@@ -501,6 +505,7 @@ mod tests {
             pgp_cipher: MockPGPCipher::signing(),
             release_tracker: tracker,
             package_store: packages,
+            give_up_after: GIVE_UP_AFTER,
             snapshot: Default::default(),
         }
     }
@@ -560,6 +565,9 @@ mod tests {
         tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(Default::default()) }));
+        tracker
+            .expect_record_failure()
+            .returning(|_, _, now| Box::pin(async move { Ok(now) }));
         tracker
     }
 
