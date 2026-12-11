@@ -1,10 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, HashMap},
-    io::Write,
-    marker::PhantomData,
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::BTreeMap, io::Write, marker::PhantomData, sync::Arc};
 
 use anyhow::Context as _;
 use flate2::{Compression, write::GzEncoder};
@@ -589,7 +583,7 @@ where
 #[derive(Debug)]
 struct ReleaseMetadataBuilder {
     config: Arc<Config>,
-    architectures: HashMap<String, ArchitectureMetadataBuilder>,
+    architectures: BTreeMap<String, ArchitectureMetadataBuilder>,
 }
 
 impl ReleaseMetadataBuilder {
@@ -880,6 +874,75 @@ SHA256:
                 "SHA256 stanza is missing an entry for {path}; parsed entries: {sha256_entries:?}"
             );
         }
+    }
+
+    #[test]
+    fn release_lists_architectures_in_sorted_order() {
+        let config = Arc::new(Config {
+            origin: "TestOrigin".into(),
+            label: "TestLabel".into(),
+            suite: "test".into(),
+            version: "0.1.0".into(),
+            codename: "testcode".into(),
+            description: "Test repo".into(),
+            repositories: vec!["testrepo".to_string()],
+        });
+        let mut builder = ReleaseMetadataBuilder::new(config);
+        for arch in ["riscv64", "i386", "arm64", "ppc64el", "amd64", "armhf"] {
+            builder.insert(entity::Package {
+                metadata: PackageMetadata {
+                    control: PackageControl {
+                        package: "libcaca".into(),
+                        version: "1.1.1".into(),
+                        section: Some("section".into()),
+                        priority: "priority".into(),
+                        architecture: arch.into(),
+                        maintainer: "notme".into(),
+                        description: vec!["description".into()],
+                        others: Default::default(),
+                    },
+                    file: FileMetadata {
+                        size: 512,
+                        sha256: "shasha".into(),
+                    },
+                },
+                asset: DebAsset {
+                    repo_owner: "owner".into(),
+                    repo_name: "name".into(),
+                    release_id: 1234,
+                    asset_id: 1234,
+                    filename: format!("foo_{arch}.deb"),
+                    url: "http://example.com/foo.deb".into(),
+                    size: 123456,
+                    sha256: Some("sha256".into()),
+                },
+            });
+        }
+        let release_metadata = builder
+            .build::<UniqueClock>(&MockPGPCipher::signing())
+            .unwrap()
+            .metadata;
+
+        let sorted = ["amd64", "arm64", "armhf", "i386", "ppc64el", "riscv64"];
+        let names: Vec<&str> = release_metadata
+            .architectures
+            .iter()
+            .map(|arch| arch.name.as_str())
+            .collect();
+        assert_eq!(names, sorted);
+
+        let serialized = release_metadata.serialize().to_string();
+        let listed: Vec<String> = parse_deb822_field_entries(&serialized, "SHA256")
+            .iter()
+            .filter_map(|entry| entry.rsplit(' ').next())
+            .filter(|path| path.ends_with("/Packages"))
+            .map(str::to_string)
+            .collect();
+        let expected: Vec<String> = sorted
+            .iter()
+            .map(|arch| format!("main/binary-{arch}/Packages"))
+            .collect();
+        assert_eq!(listed, expected);
     }
 
     /// With no architectures the checksum sections are omitted entirely; the
