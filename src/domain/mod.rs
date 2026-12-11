@@ -530,6 +530,15 @@ where
         }
     }
 
+    /// Rebuilds a stored Release from stored packages and the current config, so served
+    /// hashes and names match. A fresh database keeps no Release until the first sync.
+    pub async fn rebuild_stored_release(&self) -> anyhow::Result<()> {
+        if self.release_storage.find_latest_release().await.is_none() {
+            return Ok(());
+        }
+        self.rebuild_release().await
+    }
+
     async fn rebuild_release(&self) -> anyhow::Result<()> {
         let all_packages = self.package_store.list_all_packages().await?;
         let mut builder = ReleaseMetadataBuilder::new(self.config.clone());

@@ -1590,6 +1590,8 @@ mod tests {
             hex::encode(sha2::Sha256::digest(&gz)),
             arch.compressed_sha256
         );
+        assert_eq!(plain.len() as u64, arch.plain_size);
+        assert_eq!(gz.len() as u64, arch.compressed_size);
         plain
     }
 
@@ -1644,6 +1646,128 @@ mod tests {
         assert!(!plain.contains("a-old"));
         const SORTED: &str = "Conffiles: /etc/a.conf 0123\n /etc/b.conf 4567\nConflicts: old-tool\nDepends: libc6 (>= 2.34)\nHomepage: https://example.com\nInstalled-Size: 42\nPre-Depends: dpkg (>= 1.15)\nProvides: tool\nRecommends: ca-certificates\nSuggests: zstd\n";
         assert_eq!(plain.matches(SORTED).count(), 2);
+    }
+
+    fn restart_rel(release_id: u64) -> ReleaseIdentifier {
+        ReleaseIdentifier {
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            release_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn should_serve_packages_matching_release_when_packages_stored_after_release_and_restarted()
+     {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .insert_scanned_packages(&[restart_rel(1)], &[restart_package(1, 1, "alpha", "a")])
+                .await
+                .unwrap();
+            restart_service(&storage, vec![])
+                .synchronize()
+                .await
+                .unwrap();
+            storage
+                .insert_scanned_packages(&[restart_rel(2)], &[restart_package(2, 2, "beta", "b")])
+                .await
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let svc = restart_service(&storage, vec![]);
+        svc.rebuild_stored_release().await.unwrap();
+        let plain = assert_packages_match_release(&svc).await;
+
+        assert!(plain.contains("Package: alpha\n"));
+        assert!(plain.contains("Package: beta\n"));
+    }
+
+    #[tokio::test]
+    async fn should_use_configured_suite_and_codename_when_restarted_after_rename() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .insert_release(ReleaseMetadata {
+                    origin: "o".into(),
+                    label: "l".into(),
+                    suite: "a".into(),
+                    version: "v".into(),
+                    codename: "x".into(),
+                    date: Utc::now(),
+                    architectures: vec![],
+                    components: vec!["main".to_string()],
+                    description: "d".into(),
+                    translation: Default::default(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let svc = restart_service(&storage, vec![]);
+        svc.rebuild_stored_release().await.unwrap();
+
+        let release = svc.release_metadata().await.unwrap().unwrap();
+        assert_eq!(release.suite, "s");
+        assert_eq!(release.codename, "c");
+    }
+
+    #[tokio::test]
+    async fn should_not_create_release_when_none_stored_at_startup() {
+        let storage = create_test_storage().await;
+
+        restart_service(&storage, vec![])
+            .rebuild_stored_release()
+            .await
+            .unwrap();
+
+        assert!(storage.find_latest_release().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn should_fail_startup_rebuild_when_release_save_fails() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        {
+            let storage = SqliteStorage::new(&db_path).await.unwrap();
+            storage
+                .insert_scanned_packages(&[restart_rel(1)], &[restart_package(1, 1, "alpha", "a")])
+                .await
+                .unwrap();
+            restart_service(&storage, vec![])
+                .synchronize()
+                .await
+                .unwrap();
+        }
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        let before = storage.find_latest_release().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_arch BEFORE INSERT ON architecture_metadata \
+             BEGIN SELECT RAISE(ABORT, 'disk refused'); END",
+        )
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+
+        let err = restart_service(&storage, vec![])
+            .rebuild_stored_release()
+            .await
+            .unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(message.contains("disk refused"), "{message}");
+        assert!(message.contains("saving release metadata"), "{message}");
+        assert_eq!(
+            format!("{:?}", storage.find_latest_release().await),
+            format!("{before:?}")
+        );
     }
 
     fn apk_service(
