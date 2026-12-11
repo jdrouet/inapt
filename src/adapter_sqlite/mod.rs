@@ -22,6 +22,11 @@ const SQL_SELECT_SCANNED_RELEASES_BATCH: &str =
 const SQL_INSERT_SCANNED_RELEASES_BATCH: &str =
     "INSERT OR IGNORE INTO scanned_releases (kind, release_id, repo_owner, repo_name, scanned_at) ";
 
+// The no-op update makes RETURNING yield the stored first failure on conflict.
+const SQL_INSERT_RELEASE_FAILURE: &str = "INSERT INTO release_failures (kind, repo_owner, repo_name, release_id, first_failed_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, repo_owner, repo_name, release_id) DO UPDATE SET first_failed_at = first_failed_at RETURNING first_failed_at";
+
+const SQL_DELETE_RELEASE_FAILURE: &str = "DELETE FROM release_failures WHERE kind = ? AND repo_owner = ? AND repo_name = ? AND release_id = ?";
+
 const SQL_INSERT_GITHUB_RELEASES_BATCH: &str =
     "INSERT OR IGNORE INTO github_releases (id, repo_owner, repo_name, scanned_at) ";
 
@@ -303,6 +308,16 @@ impl SqliteStorage {
         });
         query_builder.build().execute(&mut *conn).await?;
 
+        for release in releases {
+            sqlx::query(SQL_DELETE_RELEASE_FAILURE)
+                .bind(kind.as_str())
+                .bind(&release.repo_owner)
+                .bind(&release.repo_name)
+                .bind(release.release_id as i64)
+                .execute(&mut *conn)
+                .await?;
+        }
+
         Ok(())
     }
 
@@ -374,6 +389,33 @@ impl crate::domain::prelude::ReleaseTracker for SqliteStorage {
         let rows: Vec<(i64,)> = query_builder.build_query_as().fetch_all(&self.pool).await?;
 
         Ok(rows.into_iter().map(|(id,)| id as u64).collect())
+    }
+
+    #[tracing::instrument(
+        skip(self, release),
+        fields(
+            db.system = "sqlite",
+            db.statement = SQL_INSERT_RELEASE_FAILURE,
+            span.type = "sql",
+            otel.kind = "client"
+        )
+    )]
+    async fn record_failure(
+        &self,
+        kind: crate::domain::prelude::ReleaseKind,
+        release: &crate::domain::prelude::ReleaseIdentifier,
+        now: chrono::DateTime<Utc>,
+    ) -> anyhow::Result<chrono::DateTime<Utc>> {
+        let (first_failed_at,): (String,) = sqlx::query_as(SQL_INSERT_RELEASE_FAILURE)
+            .bind(kind.as_str())
+            .bind(&release.repo_owner)
+            .bind(&release.repo_name)
+            .bind(release.release_id as i64)
+            .bind(now.to_rfc3339())
+            .fetch_one(&self.pool)
+            .await?;
+
+        Ok(chrono::DateTime::parse_from_rfc3339(&first_failed_at)?.with_timezone(&Utc))
     }
 }
 
@@ -623,6 +665,8 @@ pub(crate) mod tests {
         MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
         MockRsaSigner, PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseStore, ReleaseTracker,
     };
+
+    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
 
     async fn create_test_storage() -> SqliteStorage {
         let temp_dir = temp_file::empty();
@@ -1204,6 +1248,7 @@ pub(crate) mod tests {
             pgp_cipher: MockPGPCipher::signing(),
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            give_up_after: GIVE_UP_AFTER,
             snapshot: Default::default(),
         }
     }
@@ -1416,6 +1461,7 @@ pub(crate) mod tests {
         package_source: MockPackageSource,
         apk_extractor: MockApkMetadataExtractor,
     ) -> crate::domain::ApkRepositoryService<
+        chrono::Utc,
         MockPackageSource,
         MockApkMetadataExtractor,
         MockRsaSigner,
@@ -1432,11 +1478,13 @@ pub(crate) mod tests {
                 description: "d".into(),
                 repositories: vec!["owner/repo".to_string()],
             }),
+            clock: PhantomData::<chrono::Utc>,
             package_source,
             apk_extractor,
             rsa_signer: MockRsaSigner::new(),
             release_tracker: storage.clone(),
             apk_package_store: storage.clone(),
+            give_up_after: GIVE_UP_AFTER,
         }
     }
 
@@ -1486,6 +1534,7 @@ pub(crate) mod tests {
             !is_scanned(&storage, ReleaseKind::Deb).await,
             "deb release marked scanned after failed download"
         );
+        assert_eq!(row_count(&storage, "release_failures").await, 1);
 
         let mut working = source(MockPackageSource::new());
         working
@@ -1507,6 +1556,7 @@ pub(crate) mod tests {
             is_scanned(&storage, ReleaseKind::Deb).await,
             "deb release not marked scanned after successful retry"
         );
+        assert_eq!(row_count(&storage, "release_failures").await, 0);
 
         let mut idle = source(MockPackageSource::new());
         idle.expect_fetch_deb().never();
@@ -1552,6 +1602,7 @@ pub(crate) mod tests {
             !is_scanned(&storage, ReleaseKind::Apk).await,
             "apk release marked scanned after failed download"
         );
+        assert_eq!(row_count(&storage, "release_failures").await, 1);
 
         let mut working = source();
         working
@@ -1577,6 +1628,7 @@ pub(crate) mod tests {
             is_scanned(&storage, ReleaseKind::Apk).await,
             "apk release not marked scanned after successful retry"
         );
+        assert_eq!(row_count(&storage, "release_failures").await, 0);
 
         let mut idle = source();
         idle.expect_fetch_apk().never();
@@ -1968,6 +2020,256 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 2);
+    }
+
+    fn gone_deb_extractor() -> MockDebMetadataExtractor {
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor.expect_extract_metadata().returning(|path| {
+            let id = id_of(path);
+            Box::pin(async move { Ok(gone_test_deb(id, 0).metadata) })
+        });
+        extractor
+    }
+
+    fn gone_apk_extractor() -> MockApkMetadataExtractor {
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().returning(|path| {
+            let id = id_of(path);
+            Box::pin(async move { Ok(gone_test_apk(id, 0).metadata) })
+        });
+        extractor
+    }
+
+    fn at_secs(secs: i64) -> chrono::DateTime<Utc> {
+        chrono::DateTime::from_timestamp(secs, 0).unwrap()
+    }
+
+    #[tokio::test]
+    async fn should_keep_first_failure_per_kind_until_release_is_scanned() {
+        let storage = create_test_storage().await;
+        let first = |kind, secs| {
+            let storage = storage.clone();
+            async move {
+                storage
+                    .record_failure(kind, &restart_rel(1), at_secs(secs))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(first(ReleaseKind::Deb, 1).await, at_secs(1));
+        assert_eq!(first(ReleaseKind::Deb, 2).await, at_secs(1));
+        assert_eq!(first(ReleaseKind::Apk, 2).await, at_secs(2));
+
+        storage
+            .insert_scanned_packages(&[restart_rel(1)], &[])
+            .await
+            .unwrap();
+        assert_eq!(first(ReleaseKind::Deb, 3).await, at_secs(3));
+        assert_eq!(first(ReleaseKind::Apk, 4).await, at_secs(2));
+    }
+
+    #[tokio::test]
+    async fn should_keep_scanned_releases_when_upgrading_database_from_before_release_failures() {
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        let pool = SqlitePoolOptions::new()
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&db_path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(20261120000008, &pool)
+            .await
+            .unwrap();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO github_releases (id, repo_owner, repo_name, scanned_at) VALUES (1, 'owner', 'repo', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO scanned_releases (kind, release_id, repo_owner, repo_name, scanned_at) VALUES ('deb', 1, 'owner', 'repo', ?)",
+        )
+        .bind(&now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![1]
+        );
+        assert_eq!(
+            storage
+                .record_failure(ReleaseKind::Deb, &restart_rel(2), at_secs(5))
+                .await
+                .unwrap(),
+            at_secs(5)
+        );
+    }
+
+    fn assert_gave_up_on(text: &str, asset: &str) {
+        let errors: Vec<_> = text.lines().filter(|l| l.contains(" ERROR ")).collect();
+        assert_eq!(errors.len(), 1, "{text}");
+        assert!(
+            errors[0].contains(&format!(
+                "giving up on asset, publishing release without it repo.owner=owner repo.name=repo release_id=1 asset={asset} failing_for_secs="
+            )),
+            "{text}"
+        );
+        assert!(
+            errors[0].ends_with(&format!(
+                "error=unable to download {asset}: download failed"
+            )),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_publish_deb_release_without_failing_asset_when_failing_for_the_limit() {
+        let logs = crate::tracing::testing::capture_logs();
+        let storage = create_test_storage().await;
+        let repos = vec!["owner/repo".to_string()];
+        storage
+            .record_failure(
+                ReleaseKind::Deb,
+                &restart_rel(1),
+                Utc::now() - chrono::Duration::days(8),
+            )
+            .await
+            .unwrap();
+
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = deb_gone_source(&[
+            (100, Fetch::Healthy),
+            (101, Fetch::Fails),
+            (200, Fetch::Healthy),
+        ]);
+        svc.deb_extractor = gone_deb_extractor();
+        svc.synchronize()
+            .await
+            .expect("a given-up asset must not fail the sync");
+
+        assert_gave_up_on(&logs.text(), "pkg-101_1.0.0_amd64.deb");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![1, 2]
+        );
+        assert!(storage.find_package_by_asset_id(100).await.is_some());
+        assert!(storage.find_package_by_asset_id(200).await.is_some());
+        assert!(storage.find_package_by_asset_id(101).await.is_none());
+        let plain = String::from_utf8(
+            svc.snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .packages("amd64")
+                .unwrap()
+                .plain
+                .clone(),
+        )
+        .unwrap();
+        assert!(plain.contains("Package: pkg-100\n"));
+        assert!(plain.contains("Package: pkg-200\n"));
+        assert!(!plain.contains("pkg-101"));
+        assert_eq!(row_count(&storage, "release_failures").await, 0);
+
+        let mut idle = deb_gone_source(&[]);
+        idle.expect_fetch_deb().never();
+        let mut svc = restart_service(&storage, repos);
+        svc.package_source = idle;
+        svc.synchronize().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn should_publish_apk_release_without_failing_asset_when_failing_for_the_limit() {
+        let logs = crate::tracing::testing::capture_logs();
+        let storage = create_test_storage().await;
+        storage
+            .record_failure(
+                ReleaseKind::Apk,
+                &restart_rel(1),
+                Utc::now() - chrono::Duration::days(8),
+            )
+            .await
+            .unwrap();
+
+        apk_service(
+            &storage,
+            apk_gone_source(&[
+                (100, Fetch::Healthy),
+                (101, Fetch::Fails),
+                (200, Fetch::Healthy),
+            ]),
+            gone_apk_extractor(),
+        )
+        .synchronize()
+        .await
+        .expect("a given-up asset must not fail the sync");
+
+        assert_gave_up_on(&logs.text(), "pkg-101-1.0.0-r0.apk");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![1, 2]
+        );
+        for (id, stored) in [(100, true), (200, true), (101, false)] {
+            assert_eq!(
+                storage
+                    .find_apk_package_by_asset_id(id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                stored,
+                "asset {id}"
+            );
+        }
+        assert_eq!(row_count(&storage, "release_failures").await, 0);
+
+        let mut idle = apk_gone_source(&[]);
+        idle.expect_fetch_apk().never();
+        apk_service(&storage, idle, MockApkMetadataExtractor::new())
+            .synchronize()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn should_retry_apk_release_when_only_its_deb_failure_reached_the_limit() {
+        let storage = create_test_storage().await;
+        storage
+            .record_failure(
+                ReleaseKind::Deb,
+                &restart_rel(1),
+                Utc::now() - chrono::Duration::days(8),
+            )
+            .await
+            .unwrap();
+
+        let result = apk_service(
+            &storage,
+            apk_gone_source(&[
+                (100, Fetch::Healthy),
+                (101, Fetch::Fails),
+                (200, Fetch::Healthy),
+            ]),
+            gone_apk_extractor(),
+        )
+        .synchronize()
+        .await;
+
+        assert!(result.is_err(), "apk failure is only minutes old");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![2]
+        );
     }
 
     // A temporary failure fails the sync and leaves its release unscanned,

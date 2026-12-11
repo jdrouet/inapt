@@ -186,6 +186,15 @@ pub trait ReleaseTracker: Send + Sync + 'static {
         kind: ReleaseKind,
         releases: &[ReleaseIdentifier],
     ) -> impl Future<Output = anyhow::Result<std::collections::HashSet<u64>>> + Send;
+
+    /// Record that a release failed at `now` unless a failure is already recorded;
+    /// returns the time of the first recorded failure.
+    fn record_failure(
+        &self,
+        kind: ReleaseKind,
+        release: &ReleaseIdentifier,
+        now: DateTime<Utc>,
+    ) -> impl Future<Output = anyhow::Result<DateTime<Utc>>> + Send;
 }
 
 #[cfg(test)]
@@ -202,13 +211,20 @@ mockall::mock! {
             kind: ReleaseKind,
             releases: &[ReleaseIdentifier],
         ) -> impl Future<Output = anyhow::Result<std::collections::HashSet<u64>>> + Send;
+
+        fn record_failure(
+            &self,
+            kind: ReleaseKind,
+            release: &ReleaseIdentifier,
+            now: DateTime<Utc>,
+        ) -> impl Future<Output = anyhow::Result<DateTime<Utc>>> + Send;
     }
 }
 
 /// Stores individual packages for incremental updates.
 pub trait PackageStore: Send + Sync + 'static {
-    /// Mark the releases scanned for Deb and insert their packages in one transaction;
-    /// on failure neither is stored, so the next sync retries the releases.
+    /// Mark the releases scanned for Deb, clear their failure records and insert their
+    /// packages in one transaction; on failure none is stored, so the next sync retries.
     fn insert_scanned_packages(
         &self,
         releases: &[ReleaseIdentifier],
@@ -366,8 +382,8 @@ mockall::mock! {
 
 /// Stores APK packages for incremental updates.
 pub trait ApkPackageStore: Send + Sync + 'static {
-    /// Mark the releases scanned for Apk and insert their packages in one transaction;
-    /// on failure neither is stored, so the next sync retries the releases.
+    /// Mark the releases scanned for Apk, clear their failure records and insert their
+    /// packages in one transaction; on failure none is stored, so the next sync retries.
     fn insert_scanned_apk_packages(
         &self,
         releases: &[ReleaseIdentifier],
