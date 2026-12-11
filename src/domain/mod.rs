@@ -1929,7 +1929,10 @@ SHA256:
         assert!(Arc::ptr_eq(&snapshot, &again));
 
         for _ in 0..2 {
-            assert_eq!(snapshot.release, snapshot.metadata.serialize().to_string());
+            assert!(Arc::ptr_eq(
+                &snapshot,
+                &service.snapshot().await.unwrap().unwrap()
+            ));
             assert!(
                 service
                     .package("pkg", "pkg_1.0_amd64.deb")
