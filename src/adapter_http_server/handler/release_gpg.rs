@@ -2,6 +2,7 @@ use axum::extract::State;
 
 use crate::adapter_http_server::{HealthCheck, ServerState, handler::ApiError};
 
+/// Serves a detached signature over the exact Release bytes, signed once at publish time.
 #[tracing::instrument(skip_all)]
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
@@ -19,33 +20,6 @@ where
         .ok_or_else(|| ApiError::not_found("release not found"))?;
     Ok(snapshot.release_gpg.clone())
 }
-
-// The /dists/{suite}/Release.gpg endpoint serves a detached GPG signature for the Release file.
-// APT clients use this signature to verify the integrity and authenticity of the Release file by fetching it separately.
-//
-// ## Purpose
-//
-// - **Security**: Provides a cryptographic signature to confirm that the Release file has not been tampered with. It ensures that the metadata about packages (checksums, sizes, etc.) is trustworthy.
-//
-// ## Format
-//
-// The `Release.gpg` file is a standard PGP (GPG) detached signature in binary or ASCII-armored format. When using ASCII-armored format, it looks like this:
-//
-// ```/dev/null/Release.gpg#L1-6
-// -----BEGIN PGP SIGNATURE-----
-// Version: GnuPG v2
-//
-// [...signature data...]
-// -----END PGP SIGNATURE-----
-// ```
-//
-// ## Verification Process
-//
-// 1. **Fetch `Release`**: The APT client downloads the plain-text `Release` file.
-// 2. **Fetch `Release.gpg`**: The client downloads the detached signature.
-// 3. **Verify**: The client uses the repository's public key (which must be in its keyring) to verify that the signature in `Release.gpg` is valid for the `Release` file.
-//
-// If the verification is successful, APT trusts the checksums in the `Release` file and proceeds to download and verify the `Packages` files.
 
 #[cfg(test)]
 mod tests {
