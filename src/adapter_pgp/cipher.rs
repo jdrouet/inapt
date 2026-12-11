@@ -179,4 +179,61 @@ mod tests {
             .unwrap();
         verifier.verify_bytes(body.as_bytes()).unwrap();
     }
+
+    #[test]
+    fn should_sign_release_snapshot_verifiably() {
+        let (cert, _) = CertBuilder::new()
+            .set_validity_period(None)
+            .add_signing_subkey()
+            .generate()
+            .unwrap();
+        let policy = StandardPolicy::new();
+        let keypair = cert
+            .keys()
+            .secret()
+            .with_policy(&policy, None)
+            .alive()
+            .revoked(false)
+            .for_signing()
+            .secret()
+            .next()
+            .unwrap()
+            .key()
+            .clone()
+            .into_keypair()
+            .unwrap();
+        let client = super::super::PGPClient { keypair };
+
+        let metadata = crate::domain::entity::ReleaseMetadata {
+            origin: "inapt".into(),
+            label: "inapt".into(),
+            suite: "stable".into(),
+            version: "1".into(),
+            codename: "stable".into(),
+            date: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            architectures: vec![crate::domain::entity::ArchitectureMetadata {
+                name: "amd64".into(),
+                ..Default::default()
+            }],
+            components: vec!["main".into()],
+            description: "-leading dash".into(),
+            translation: Default::default(),
+        };
+        let snapshot = crate::domain::entity::ReleaseSnapshot::new(metadata, &client).unwrap();
+
+        DetachedVerifierBuilder::from_bytes(snapshot.release_gpg.as_bytes())
+            .unwrap()
+            .with_policy(&policy, None, Helper { cert: &cert })
+            .unwrap()
+            .verify_bytes(snapshot.release.as_bytes())
+            .unwrap();
+
+        let mut verifier = VerifierBuilder::from_bytes(snapshot.in_release.as_bytes())
+            .unwrap()
+            .with_policy(&policy, None, Helper { cert: &cert })
+            .unwrap();
+        let mut recovered = Vec::new();
+        verifier.read_to_end(&mut recovered).unwrap();
+        assert_eq!(String::from_utf8(recovered).unwrap(), snapshot.release);
+    }
 }

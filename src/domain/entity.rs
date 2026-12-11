@@ -260,18 +260,28 @@ impl IndexFile {
     }
 }
 
-/// A Release and the index files it lists, built together so the checksums match the bytes.
+/// A Release, its signatures and the index files it lists, built together so the checksums
+/// and signatures match the bytes.
 #[derive(Debug, Clone)]
 pub struct ReleaseSnapshot {
     pub metadata: ReleaseMetadata,
+    /// The rendered Release text, with the checksums of the index files below.
+    pub release: String,
+    /// `release` as an OpenPGP cleartext-signed message.
+    pub in_release: String,
+    /// Detached signature over `release`.
+    pub release_gpg: String,
     packages: HashMap<String, IndexFile>,
     pub translation: IndexFile,
 }
 
 impl ReleaseSnapshot {
     /// Builds every index file once from the packages in `metadata`, and replaces any
-    /// checksums in `metadata` with ones computed from those bytes.
-    pub fn new(mut metadata: ReleaseMetadata) -> std::io::Result<Self> {
+    /// checksums in `metadata` with ones computed from those bytes. Then renders and signs the Release.
+    pub fn new(
+        mut metadata: ReleaseMetadata,
+        cipher: &impl super::prelude::PGPCipher,
+    ) -> anyhow::Result<Self> {
         let mut packages = HashMap::new();
         for arch in &mut metadata.architectures {
             let file = IndexFile::new(packages_content(&arch.packages))?;
@@ -280,8 +290,14 @@ impl ReleaseSnapshot {
         }
         let translation = translation_index(&metadata.architectures)?;
         metadata.translation = TranslationMetadata::from_index(&translation);
+        let release = metadata.serialize().to_string();
+        let in_release = cipher.sign_cleartext(&release)?;
+        let release_gpg = cipher.sign(&release)?;
         Ok(Self {
             metadata,
+            release,
+            in_release,
+            release_gpg,
             packages,
             translation,
         })

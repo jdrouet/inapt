@@ -372,34 +372,6 @@ where
         Ok(self.published().await)
     }
 
-    async fn release_metadata(&self) -> anyhow::Result<Option<entity::ReleaseMetadata>> {
-        Ok(self
-            .published()
-            .await
-            .map(|snapshot| snapshot.metadata.clone()))
-    }
-
-    /// Get the InRelease document: the Release metadata as an OpenPGP cleartext-signed message.
-    async fn signed_release_metadata(&self) -> anyhow::Result<Option<String>> {
-        let Some(metadata) = self.release_metadata().await? else {
-            return Ok(None);
-        };
-
-        let metadata = metadata.serialize().to_string();
-        let signed = self.pgp_cipher.sign_cleartext(metadata.as_str())?;
-        Ok(Some(signed))
-    }
-
-    async fn release_gpg_signature(&self) -> anyhow::Result<Option<String>> {
-        let Some(metadata) = self.release_metadata().await? else {
-            return Ok(None);
-        };
-
-        let metadata = metadata.serialize().to_string();
-        let signature = self.pgp_cipher.sign(metadata.as_str())?;
-        Ok(Some(signature))
-    }
-
     async fn package(&self, name: &str, filename: &str) -> anyhow::Result<Option<entity::Package>> {
         let Some(snapshot) = self.published().await else {
             return Ok(None);
@@ -484,7 +456,7 @@ where
         for package in all_packages {
             builder.insert(package);
         }
-        let snapshot = builder.build::<C>()?;
+        let snapshot = builder.build::<C>(&self.pgp_cipher)?;
         self.release_storage
             .insert_release(snapshot.metadata.clone())
             .await?;
@@ -635,7 +607,10 @@ impl ReleaseMetadataBuilder {
             .insert(package);
     }
 
-    fn build<C: prelude::Clock>(mut self) -> anyhow::Result<entity::ReleaseSnapshot> {
+    fn build<C: prelude::Clock>(
+        mut self,
+        cipher: &impl prelude::PGPCipher,
+    ) -> anyhow::Result<entity::ReleaseSnapshot> {
         // apt rejects a Release without hash entries, so an empty repository lists one empty architecture.
         if self.architectures.is_empty() {
             self.architectures
@@ -647,18 +622,21 @@ impl ReleaseMetadataBuilder {
             .map(|(name, values)| values.build(name))
             .collect();
 
-        Ok(entity::ReleaseSnapshot::new(entity::ReleaseMetadata {
-            origin: self.config.origin.clone(),
-            label: self.config.label.clone(),
-            suite: self.config.suite.clone(),
-            version: self.config.version.clone(),
-            codename: self.config.codename.clone(),
-            date: C::now(),
-            architectures,
-            components: vec!["main".into()],
-            description: self.config.description.clone(),
-            translation: Default::default(),
-        })?)
+        entity::ReleaseSnapshot::new(
+            entity::ReleaseMetadata {
+                origin: self.config.origin.clone(),
+                label: self.config.label.clone(),
+                suite: self.config.suite.clone(),
+                version: self.config.version.clone(),
+                codename: self.config.codename.clone(),
+                date: C::now(),
+                architectures,
+                components: vec!["main".into()],
+                description: self.config.description.clone(),
+                translation: Default::default(),
+            },
+            cipher,
+        )
     }
 }
 
@@ -730,7 +708,7 @@ mod tests {
             repositories: vec!["testrepo".to_string()],
         });
         let release = ReleaseMetadataBuilder::new(config)
-            .build::<UniqueClock>()
+            .build::<UniqueClock>(&MockPGPCipher::signing())
             .unwrap()
             .metadata;
         assert_eq!(release.architectures.len(), 1);
@@ -787,7 +765,10 @@ mod tests {
                 sha256: Some("sha256".into()),
             },
         });
-        let release_metadata = builder.build::<UniqueClock>().unwrap().metadata;
+        let release_metadata = builder
+            .build::<UniqueClock>(&MockPGPCipher::signing())
+            .unwrap()
+            .metadata;
         assert!(!release_metadata.architectures.is_empty());
         similar_asserts::assert_eq!(
             release_metadata.serialize().to_string(),
@@ -860,7 +841,10 @@ SHA256:
                 },
             });
         }
-        let release_metadata = builder.build::<UniqueClock>().unwrap().metadata;
+        let release_metadata = builder
+            .build::<UniqueClock>(&MockPGPCipher::signing())
+            .unwrap()
+            .metadata;
         let serialized = release_metadata.serialize().to_string();
 
         // Criterion 1: no blank line anywhere in the body -> exactly one stanza.
@@ -1094,7 +1078,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: mock_deb_extractor,
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: mock_release_tracker,
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1143,7 +1127,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: MockReleaseTracker::new(),
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1277,7 +1261,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: MockReleaseTracker::new(),
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1316,7 +1300,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: MockReleaseStore::new(),
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: MockReleaseTracker::new(),
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1355,7 +1339,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: MockReleaseTracker::new(),
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1365,216 +1349,6 @@ SHA256:
             .unwrap_err()
             .to_string();
         assert_eq!(err, "synchronization failed: release rebuild: disk full");
-    }
-
-    // AptRepositoryReader tests
-
-    #[tokio::test]
-    async fn should_do_release_metadata_successfully() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-        let release_meta = crate::domain::entity::ReleaseMetadata {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            date: chrono::Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "Test repo".into(),
-            translation: Default::default(),
-        };
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: published(release_meta),
-        };
-        let result = crate::domain::prelude::AptRepositoryReader::release_metadata(&service).await;
-        assert!(result.is_ok());
-        let meta = result.unwrap().unwrap();
-        assert_eq!(meta.origin, "TestOrigin");
-    }
-
-    #[tokio::test]
-    async fn should_do_release_metadata_not_found() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: Default::default(),
-        };
-        let result = crate::domain::prelude::AptRepositoryReader::release_metadata(&service).await;
-        assert!(matches!(result, Ok(None)));
-    }
-
-    #[tokio::test]
-    async fn should_do_release_gpg_signature_successfully() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-        let release_meta = crate::domain::entity::ReleaseMetadata {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            date: chrono::Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "Test repo".into(),
-            translation: Default::default(),
-        };
-
-        let mut mock_pgp_cipher = MockPGPCipher::new();
-        mock_pgp_cipher
-            .expect_sign()
-            .returning(|_| Ok("SIGNATURE".to_string()));
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: mock_pgp_cipher,
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: published(release_meta),
-        };
-        let result =
-            crate::domain::prelude::AptRepositoryReader::release_gpg_signature(&service).await;
-        assert!(result.is_ok());
-        let signature = result.unwrap().unwrap();
-        assert_eq!(signature, "SIGNATURE");
-    }
-
-    #[tokio::test]
-    async fn should_return_cleartext_signed_inrelease() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-        let release_meta = crate::domain::entity::ReleaseMetadata {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            date: chrono::Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "Test repo".into(),
-            translation: Default::default(),
-        };
-
-        let mut mock_pgp_cipher = MockPGPCipher::new();
-        mock_pgp_cipher.expect_sign_cleartext().returning(|_| {
-            Ok(
-                "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nBODY\n-----BEGIN PGP SIGNATURE-----\n\nSIG\n-----END PGP SIGNATURE-----\n"
-                    .to_string(),
-            )
-        });
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: mock_pgp_cipher,
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: published(release_meta),
-        };
-        let result =
-            crate::domain::prelude::AptRepositoryReader::signed_release_metadata(&service).await;
-        assert!(result.is_ok());
-        let signed = result.unwrap().unwrap();
-        assert_eq!(
-            signed,
-            "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nBODY\n-----BEGIN PGP SIGNATURE-----\n\nSIG\n-----END PGP SIGNATURE-----\n"
-        );
-    }
-
-    #[tokio::test]
-    async fn should_do_release_gpg_signature_not_found() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-
-        let mock_pgp_cipher = MockPGPCipher::new();
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: mock_pgp_cipher,
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: Default::default(),
-        };
-        let result =
-            crate::domain::prelude::AptRepositoryReader::release_gpg_signature(&service).await;
-        assert!(matches!(result, Ok(None)));
     }
 
     // Incremental synchronization tests
@@ -1704,7 +1478,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: mock_deb_extractor,
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: mock_release_tracker,
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1792,7 +1566,7 @@ SHA256:
             package_source: mock_package_source,
             release_storage: mock_release_store,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: mock_release_tracker,
             package_store: mock_package_store,
             snapshot: Default::default(),
@@ -1849,13 +1623,16 @@ SHA256:
         for package in packages {
             builder.insert(package);
         }
-        builder.build::<UniqueClock>().unwrap().metadata
+        builder
+            .build::<UniqueClock>(&MockPGPCipher::signing())
+            .unwrap()
+            .metadata
     }
 
     type PublishedSnapshot = Arc<tokio::sync::RwLock<Option<Arc<entity::ReleaseSnapshot>>>>;
 
     fn published(metadata: entity::ReleaseMetadata) -> PublishedSnapshot {
-        let snapshot = entity::ReleaseSnapshot::new(metadata).unwrap();
+        let snapshot = entity::ReleaseSnapshot::new(metadata, &MockPGPCipher::signing()).unwrap();
         Arc::new(tokio::sync::RwLock::new(Some(Arc::new(snapshot))))
     }
 
@@ -1877,7 +1654,7 @@ SHA256:
             package_source: MockPackageSource::new(),
             release_storage,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: MockReleaseTracker::new(),
             package_store,
             snapshot: Default::default(),
@@ -1886,9 +1663,10 @@ SHA256:
 
     #[test]
     fn should_find_architecture_by_plain_hash() {
-        let snapshot = entity::ReleaseSnapshot::new(release_of(vec![test_package(
-            "pkg", "1.0", "amd64", "A pkg",
-        )]))
+        let snapshot = entity::ReleaseSnapshot::new(
+            release_of(vec![test_package("pkg", "1.0", "amd64", "A pkg")]),
+            &MockPGPCipher::signing(),
+        )
         .unwrap();
         let hash = &snapshot.metadata.architectures[0].plain_sha256;
         let (architecture, compressed, body) = snapshot.packages_by_hash(hash).unwrap();
@@ -1899,9 +1677,10 @@ SHA256:
 
     #[test]
     fn should_find_architecture_by_compressed_hash() {
-        let snapshot = entity::ReleaseSnapshot::new(release_of(vec![test_package(
-            "pkg", "1.0", "arm64", "A pkg",
-        )]))
+        let snapshot = entity::ReleaseSnapshot::new(
+            release_of(vec![test_package("pkg", "1.0", "arm64", "A pkg")]),
+            &MockPGPCipher::signing(),
+        )
         .unwrap();
         let hash = &snapshot.metadata.architectures[0].compressed_sha256;
         let (architecture, compressed, body) = snapshot.packages_by_hash(hash).unwrap();
@@ -1912,9 +1691,10 @@ SHA256:
 
     #[test]
     fn should_find_translation_by_hash_when_release_lists_translation() {
-        let snapshot = entity::ReleaseSnapshot::new(release_of(vec![test_package(
-            "pkg", "1.0", "amd64", "A pkg",
-        )]))
+        let snapshot = entity::ReleaseSnapshot::new(
+            release_of(vec![test_package("pkg", "1.0", "amd64", "A pkg")]),
+            &MockPGPCipher::signing(),
+        )
         .unwrap();
         let translation = &snapshot.metadata.translation;
         assert_eq!(
@@ -1936,7 +1716,8 @@ SHA256:
 
         let mut no_architectures = snapshot.metadata.clone();
         no_architectures.architectures.clear();
-        let empty = entity::ReleaseSnapshot::new(no_architectures).unwrap();
+        let empty =
+            entity::ReleaseSnapshot::new(no_architectures, &MockPGPCipher::signing()).unwrap();
         assert_eq!(
             empty.translation_by_hash(&empty.metadata.translation.plain_sha256),
             None,
@@ -1953,7 +1734,8 @@ SHA256:
             test_package("zeta", "1.0", "amd64", "Zeta tool"),
             test_package("zeta", "1.0", "arm64", "Zeta tool"),
         ]);
-        let reference = entity::ReleaseSnapshot::new(built.clone()).unwrap();
+        let reference =
+            entity::ReleaseSnapshot::new(built.clone(), &MockPGPCipher::signing()).unwrap();
 
         let mut architectures_reversed = built.clone();
         architectures_reversed.architectures.reverse();
@@ -1972,7 +1754,8 @@ SHA256:
             ("versions reversed", versions_reversed),
             ("both reversed", both_reversed),
         ] {
-            let snapshot = entity::ReleaseSnapshot::new(variant).unwrap();
+            let snapshot =
+                entity::ReleaseSnapshot::new(variant, &MockPGPCipher::signing()).unwrap();
             let served = String::from_utf8(snapshot.translation.plain.clone()).unwrap();
             let listed = &snapshot.metadata.translation;
 
@@ -2006,9 +1789,10 @@ SHA256:
 
     #[test]
     fn should_return_none_for_unknown_hash() {
-        let snapshot = entity::ReleaseSnapshot::new(release_of(vec![test_package(
-            "pkg", "1.0", "amd64", "A pkg",
-        )]))
+        let snapshot = entity::ReleaseSnapshot::new(
+            release_of(vec![test_package("pkg", "1.0", "amd64", "A pkg")]),
+            &MockPGPCipher::signing(),
+        )
         .unwrap();
         assert_eq!(snapshot.packages_by_hash("unknownhash"), None);
     }
@@ -2055,38 +1839,100 @@ SHA256:
         );
     }
 
+    #[test]
+    fn should_render_and_sign_release_when_snapshot_built() {
+        let metadata = entity::ReleaseMetadata {
+            architectures: vec![entity::ArchitectureMetadata {
+                name: "amd64".into(),
+                packages: vec![test_package("pkg", "1.0", "amd64", "A")],
+                ..Default::default()
+            }],
+            ..release_of(vec![])
+        };
+        let metadata = entity::ReleaseMetadata {
+            translation: Default::default(),
+            ..metadata
+        };
+
+        let snapshot = entity::ReleaseSnapshot::new(metadata, &MockPGPCipher::signing()).unwrap();
+
+        assert_eq!(snapshot.release, snapshot.metadata.serialize().to_string());
+        assert!(
+            snapshot
+                .release
+                .contains(&snapshot.metadata.architectures[0].plain_sha256)
+        );
+        assert!(snapshot.release.contains("main/binary-amd64/Packages"));
+        assert_eq!(
+            snapshot.in_release,
+            format!("cleartext:{}", snapshot.release)
+        );
+        assert_eq!(
+            snapshot.release_gpg,
+            format!("detached:{}", snapshot.release)
+        );
+    }
+
+    #[tokio::test]
+    async fn should_keep_published_release_and_signatures_when_signing_fails() {
+        let mut package_store = MockPackageStore::new();
+        for description in ["Package A", "Package B"] {
+            let package = test_package("pkg", "1.0", "amd64", description);
+            package_store
+                .expect_list_all_packages()
+                .times(1)
+                .returning(move || {
+                    let package = package.clone();
+                    Box::pin(async move { Ok(vec![package]) })
+                });
+        }
+        let mut release_storage = MockReleaseStore::new();
+        release_storage
+            .expect_insert_release()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(()) }));
+        let mut service = test_service(release_storage, package_store);
+        let mut cipher = MockPGPCipher::new();
+        cipher.expect_sign().returning(|_| Ok("sig".into()));
+        cipher
+            .expect_sign_cleartext()
+            .times(1)
+            .returning(|_| Ok("clear".into()));
+        cipher
+            .expect_sign_cleartext()
+            .times(1)
+            .returning(|_| Err(anyhow::anyhow!("signing key unavailable")));
+        service.pgp_cipher = cipher;
+        service.config = Arc::new(toml::from_str::<Config>("repositories = []").unwrap());
+
+        AptRepositoryWriter::synchronize(&service).await.unwrap();
+        let first = service.published().await.unwrap();
+
+        let err = AptRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release rebuild:"), "{err}");
+        assert!(err.contains("signing key unavailable"), "{err}");
+        assert!(Arc::ptr_eq(&first, &service.published().await.unwrap()));
+    }
+
     #[tokio::test]
     async fn should_serve_reads_without_storage_once_published() {
         use crate::domain::prelude::AptRepositoryReader as _;
 
         let metadata = release_of(vec![test_package("pkg", "1.0", "amd64", "A pkg")]);
         let mut service = test_service(MockReleaseStore::new(), MockPackageStore::new());
-        service
-            .pgp_cipher
-            .expect_sign()
-            .returning(|_| Ok("SIG".into()));
-        service
-            .pgp_cipher
-            .expect_sign_cleartext()
-            .returning(|_| Ok("SIGNED".into()));
         service.snapshot = published(metadata);
         let snapshot = service.snapshot().await.unwrap().unwrap();
         let again = service.snapshot().await.unwrap().unwrap();
         assert!(Arc::ptr_eq(&snapshot, &again));
 
         for _ in 0..2 {
-            assert_eq!(
-                service.release_metadata().await.unwrap().unwrap().origin,
-                "TestOrigin"
-            );
-            assert_eq!(
-                service.signed_release_metadata().await.unwrap().as_deref(),
-                Some("SIGNED")
-            );
-            assert_eq!(
-                service.release_gpg_signature().await.unwrap().as_deref(),
-                Some("SIG")
-            );
+            assert!(Arc::ptr_eq(
+                &snapshot,
+                &service.snapshot().await.unwrap().unwrap()
+            ));
             assert!(
                 service
                     .package("pkg", "pkg_1.0_amd64.deb")

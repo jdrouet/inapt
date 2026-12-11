@@ -14,19 +14,6 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
         &self,
     ) -> impl Future<Output = anyhow::Result<Option<std::sync::Arc<ReleaseSnapshot>>>> + Send;
 
-    /// Get the Release metadata for the repository.
-    fn release_metadata(
-        &self,
-    ) -> impl Future<Output = anyhow::Result<Option<ReleaseMetadata>>> + Send;
-
-    /// Get the InRelease document: the Release metadata as an OpenPGP cleartext-signed message.
-    fn signed_release_metadata(
-        &self,
-    ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
-
-    /// Get the signature of the Release file.
-    fn release_gpg_signature(&self) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
-
     /// Get the package for a given package name and filename
     fn package(
         &self,
@@ -48,15 +35,6 @@ mockall::mock! {
         fn snapshot(
             &self,
         ) -> impl Future<Output = anyhow::Result<Option<std::sync::Arc<ReleaseSnapshot>>>> + Send;
-
-        /// Get the Release metadata for the repository.
-        fn release_metadata(&self) -> impl Future<Output = anyhow::Result<Option<ReleaseMetadata>>> + Send;
-
-        /// Get the InRelease document: the Release metadata as an OpenPGP cleartext-signed message.
-        fn signed_release_metadata(&self) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
-
-        /// Get the signature of the Release file.
-        fn release_gpg_signature(&self) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
         /// Get the package for a given package name and filename
         fn package(
@@ -305,6 +283,21 @@ mockall::mock! {
     impl PGPCipher for PGPCipher {
         fn sign(&self, data: &str) -> anyhow::Result<String>;
         fn sign_cleartext(&self, data: &str) -> anyhow::Result<String>;
+    }
+}
+
+#[cfg(test)]
+impl MockPGPCipher {
+    /// A cipher whose output names the signed text.
+    pub fn signing() -> Self {
+        let mut cipher = Self::new();
+        cipher
+            .expect_sign()
+            .returning(|data| Ok(format!("detached:{data}")));
+        cipher
+            .expect_sign_cleartext()
+            .returning(|data| Ok(format!("cleartext:{data}")));
+        cipher
     }
 }
 

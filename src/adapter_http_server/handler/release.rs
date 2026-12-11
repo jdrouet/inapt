@@ -12,15 +12,13 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let Some(meta) = state
+    let snapshot = state
         .apt_repository
-        .release_metadata()
+        .snapshot()
         .await
         .map_err(|err| ApiError::internal("unable to fetch release", err))?
-    else {
-        return Err(ApiError::not_found("release not found"));
-    };
-    Ok(meta.serialize().to_string())
+        .ok_or_else(|| ApiError::not_found("release not found"))?;
+    Ok(snapshot.release.clone())
 }
 
 #[cfg(test)]
@@ -28,7 +26,6 @@ mod tests {
     use axum::response::IntoResponse;
 
     use crate::adapter_http_server::HealthCheck;
-    use crate::domain::entity::ReleaseMetadata;
     use crate::domain::prelude::{MockApkRepositoryService, MockAptRepositoryService};
 
     #[derive(Clone)]
@@ -64,7 +61,7 @@ mod tests {
     async fn should_return_error_if_empty() {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_release_metadata()
+            .expect_snapshot()
             .once()
             .return_once(|| Box::pin(async move { Ok(None) }));
         let state = crate::adapter_http_server::ServerState {
@@ -83,17 +80,14 @@ mod tests {
         let logs = crate::tracing::testing::capture_logs();
 
         let mut apt_repository = MockAptRepositoryService::new();
-        apt_repository
-            .expect_release_metadata()
-            .once()
-            .return_once(|| {
-                Box::pin(async move {
-                    Err(
-                        anyhow::anyhow!("open /var/lib/inapt/db.sqlite: permission denied")
-                            .context("loading release metadata"),
-                    )
-                })
-            });
+        apt_repository.expect_snapshot().once().return_once(|| {
+            Box::pin(async move {
+                Err(
+                    anyhow::anyhow!("open /var/lib/inapt/db.sqlite: permission denied")
+                        .context("loading release metadata"),
+                )
+            })
+        });
         let state = crate::adapter_http_server::ServerState {
             apt_repository,
             apk_repository: MockApkRepositoryService::new(),
@@ -121,34 +115,20 @@ mod tests {
 
     #[tokio::test]
     async fn should_return_payload() {
+        let snapshot = super::super::test_snapshot("d");
+        let expected = snapshot.release.clone();
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_release_metadata()
+            .expect_snapshot()
             .once()
-            .return_once(|| {
-                let value = ReleaseMetadata {
-                    origin: "GitHub".into(),
-                    label: "Debian".into(),
-                    suite: "Stable".into(),
-                    version: "1.2.3".into(),
-                    codename: "Whatever".into(),
-                    date: chrono::DateTime::from_timestamp(1286705410, 0).unwrap(),
-                    architectures: Vec::default(),
-                    components: vec!["main".into()],
-                    description: "Mirror to GitHub".into(),
-                    translation: Default::default(),
-                };
-                Box::pin(async move { Ok(Some(value)) })
-            });
+            .return_once(move || Box::pin(async move { Ok(Some(snapshot)) }));
         let state = crate::adapter_http_server::ServerState {
             apt_repository,
             apk_repository: MockApkRepositoryService::new(),
             health_checker: MockHealthCheck,
         };
         let value = super::handler(axum::extract::State(state)).await.unwrap();
-        assert_eq!(
-            value,
-            "Origin: GitHub\nLabel: Debian\nSuite: Stable\nVersion: 1.2.3\nCodename: Whatever\nComponents: main\nDate: Sun, 10 Oct 2010 10:10:10 +0000\nAcquire-By-Hash: yes\nDescription: Mirror to GitHub\n"
-        );
+        assert_eq!(value, expected);
+        assert!(value.starts_with("Origin:"));
     }
 }

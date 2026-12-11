@@ -498,7 +498,7 @@ mod tests {
             package_source: client,
             release_storage: releases,
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: tracker,
             package_store: packages,
             snapshot: Default::default(),
