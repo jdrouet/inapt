@@ -53,6 +53,8 @@ where
     RT: prelude::ReleaseTracker,
     APKS: prelude::ApkPackageStore,
 {
+    /// Downloads and reads an asset. `Err` means only that the download failed, so the
+    /// caller leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
         fields(
@@ -65,14 +67,6 @@ where
         &self,
         asset: entity::ApkAsset,
     ) -> anyhow::Result<Option<entity::ApkPackage>> {
-        if let Some(package) = self
-            .apk_package_store
-            .find_apk_package_by_asset_id(asset.asset_id)
-            .await?
-        {
-            tracing::debug!("apk package already known, using cached value");
-            return Ok(Some(package));
-        }
         let Some(apk_file) = self
             .package_source
             .fetch_apk(&asset)
@@ -97,8 +91,9 @@ where
         }
     }
 
+    /// `Err` aborts the repository. `Ok` holds one download error per release left unscanned.
     #[tracing::instrument(skip(self))]
-    async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<()> {
+    async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<Vec<anyhow::Error>> {
         tracing::info!("streaming apk releases for incremental sync");
         let releases = self
             .package_source
@@ -106,7 +101,7 @@ where
             .await?;
 
         if releases.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let release_identifiers: Vec<prelude::ReleaseIdentifier> = releases
@@ -130,7 +125,7 @@ where
 
         if unscanned_releases.is_empty() {
             tracing::debug!("all apk releases already scanned, nothing to do");
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         tracing::info!(
@@ -138,48 +133,73 @@ where
             "processing unscanned apk releases"
         );
 
-        let releases_to_mark: Vec<prelude::ReleaseIdentifier> = unscanned_releases
-            .iter()
-            .map(|r| prelude::ReleaseIdentifier {
-                repo_owner: r.repo_owner.clone(),
-                repo_name: r.repo_name.clone(),
-                release_id: r.release_id,
-            })
-            .collect();
-
+        let mut releases_to_mark = Vec::new();
         let mut packages_to_insert = Vec::new();
-        for release in unscanned_releases {
+        let mut failures = Vec::new();
+        'releases: for release in unscanned_releases {
             tracing::info!(
                 release_id = release.release_id,
                 assets = release.assets.len(),
                 "processing apk release"
             );
 
+            let mut release_packages = Vec::new();
             for asset in release.assets {
-                if let Some(package) = self.handle_apk_package(asset).await? {
-                    if RESERVED_APK_ARCHITECTURES.contains(&package.metadata.architecture.as_str())
-                    {
-                        tracing::warn!(
-                            repo.owner = %package.asset.repo_owner,
-                            repo.name = %package.asset.repo_name,
-                            release_id = package.asset.release_id,
-                            asset = %package.asset.filename,
-                            architecture = %package.metadata.architecture,
-                            "apk architecture collides with an APT path, skipping it"
-                        );
-                        continue;
+                let filename = asset.filename.clone();
+                let cached = self
+                    .apk_package_store
+                    .find_apk_package_by_asset_id(asset.asset_id)
+                    .await?;
+                let package = if let Some(package) = cached {
+                    tracing::debug!(asset = %filename, "apk package already known, using cached value");
+                    package
+                } else {
+                    match self.handle_apk_package(asset).await {
+                        Ok(Some(package)) => package,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            tracing::warn!(
+                                repo.owner = %release.repo_owner,
+                                repo.name = %release.repo_name,
+                                release_id = release.release_id,
+                                asset = %filename,
+                                error = ?err,
+                                "unable to download asset, leaving release unscanned"
+                            );
+                            failures.push(err);
+                            continue 'releases;
+                        }
                     }
-                    packages_to_insert.push(package);
+                };
+                if RESERVED_APK_ARCHITECTURES.contains(&package.metadata.architecture.as_str()) {
+                    tracing::warn!(
+                        repo.owner = %package.asset.repo_owner,
+                        repo.name = %package.asset.repo_name,
+                        release_id = package.asset.release_id,
+                        asset = %package.asset.filename,
+                        architecture = %package.metadata.architecture,
+                        "apk architecture collides with an APT path, skipping it"
+                    );
+                    continue;
                 }
+                release_packages.push(package);
             }
+            releases_to_mark.push(prelude::ReleaseIdentifier {
+                repo_owner: release.repo_owner,
+                repo_name: release.repo_name,
+                release_id: release.release_id,
+            });
+            packages_to_insert.extend(release_packages);
         }
 
-        // Mark only after every asset is fetched so a failed download is retried.
-        self.apk_package_store
-            .insert_scanned_apk_packages(&releases_to_mark, &packages_to_insert)
-            .await?;
+        // Mark only releases whose assets all downloaded, so a failed one is retried next sync.
+        if !releases_to_mark.is_empty() {
+            self.apk_package_store
+                .insert_scanned_apk_packages(&releases_to_mark, &packages_to_insert)
+                .await?;
+        }
 
-        Ok(())
+        Ok(failures)
     }
 
     fn build_apkindex_tar_gz(
@@ -229,8 +249,11 @@ where
     async fn synchronize(&self) -> anyhow::Result<()> {
         let mut errors = Vec::with_capacity(self.config.repositories.len());
         for repo in self.config.repositories.iter() {
-            if let Err(err) = self.synchronize_apk_repo(repo.as_str()).await {
-                errors.push(format!("{repo}: {err:#}"));
+            match self.synchronize_apk_repo(repo.as_str()).await {
+                Ok(failures) => {
+                    errors.extend(failures.iter().map(|err| format!("{repo}: {err:#}")));
+                }
+                Err(err) => errors.push(format!("{repo}: {err:#}")),
             }
         }
 
@@ -2422,6 +2445,141 @@ SHA256:
 
         let result = ApkRepositoryWriter::synchronize(&service).await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn should_store_other_apk_releases_when_one_release_download_fails() {
+        use crate::domain::entity::ApkReleaseWithAssets;
+        use crate::domain::prelude::{
+            ApkRepositoryWriter, MockApkMetadataExtractor, MockApkPackageStore, MockPackageSource,
+            MockReleaseTracker, MockRsaSigner,
+        };
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_repo| {
+                Box::pin(async {
+                    let mut second = apk_test_asset(20);
+                    second.release_id = 2;
+                    Ok(vec![
+                        ApkReleaseWithAssets {
+                            release_id: 1,
+                            repo_owner: "owner".to_string(),
+                            repo_name: "apkrepo".to_string(),
+                            assets: vec![apk_test_asset(10)],
+                        },
+                        ApkReleaseWithAssets {
+                            release_id: 2,
+                            repo_owner: "owner".to_string(),
+                            repo_name: "apkrepo".to_string(),
+                            assets: vec![second],
+                        },
+                    ])
+                })
+            });
+        mock_package_source.expect_fetch_apk().returning(|asset| {
+            let result = if asset.asset_id == 10 {
+                Err(anyhow::anyhow!("downloaded 3 bytes, expected 1"))
+            } else {
+                Ok(Some(temp_file::empty()))
+            };
+            Box::pin(async move { result })
+        });
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
+
+        let mut mock_apk_extractor = MockApkMetadataExtractor::new();
+        mock_apk_extractor
+            .expect_extract_metadata()
+            .returning(|_path| Box::pin(async { Ok(apk_test_metadata("x86_64")) }));
+
+        let mut mock_apk_store = MockApkPackageStore::new();
+        mock_apk_store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| Box::pin(async { Ok(None) }));
+        mock_apk_store
+            .expect_insert_scanned_apk_packages()
+            .withf(|releases, packages| {
+                releases.len() == 1
+                    && releases[0].release_id == 2
+                    && packages.len() == 1
+                    && packages[0].asset.asset_id == 20
+            })
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
+
+        let service = ApkRepositoryService {
+            config: apk_reserved_arch_config(),
+            package_source: mock_package_source,
+            apk_extractor: mock_apk_extractor,
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: mock_release_tracker,
+            apk_package_store: mock_apk_store,
+        };
+
+        let err = ApkRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "apk synchronization failed: owner/apkrepo: unable to download pkg-10.apk: downloaded 3 bytes, expected 1"
+        );
+    }
+
+    #[tokio::test]
+    async fn should_abort_apk_repository_when_package_lookup_fails() {
+        use crate::domain::entity::ApkReleaseWithAssets;
+        use crate::domain::prelude::{
+            ApkRepositoryWriter, MockApkMetadataExtractor, MockApkPackageStore, MockPackageSource,
+            MockReleaseTracker, MockRsaSigner,
+        };
+
+        let mut mock_package_source = MockPackageSource::new();
+        mock_package_source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_repo| {
+                Box::pin(async {
+                    Ok(vec![ApkReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".to_string(),
+                        repo_name: "apkrepo".to_string(),
+                        assets: vec![apk_test_asset(10)],
+                    }])
+                })
+            });
+        mock_package_source.expect_fetch_apk().times(0);
+
+        let mut mock_release_tracker = MockReleaseTracker::new();
+        mock_release_tracker
+            .expect_filter_scanned_releases()
+            .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
+
+        let mut mock_apk_store = MockApkPackageStore::new();
+        mock_apk_store
+            .expect_find_apk_package_by_asset_id()
+            .returning(|_| Box::pin(async { Err(anyhow::anyhow!("db gone")) }));
+        mock_apk_store.expect_insert_scanned_apk_packages().times(0);
+
+        let service = ApkRepositoryService {
+            config: apk_reserved_arch_config(),
+            package_source: mock_package_source,
+            apk_extractor: MockApkMetadataExtractor::new(),
+            rsa_signer: MockRsaSigner::new(),
+            release_tracker: mock_release_tracker,
+            apk_package_store: mock_apk_store,
+        };
+
+        let err = ApkRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "apk synchronization failed: owner/apkrepo: db gone"
+        );
     }
 
     #[tokio::test]

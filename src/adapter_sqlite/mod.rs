@@ -1950,23 +1950,47 @@ pub(crate) mod tests {
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 2);
     }
 
-    // A temporary failure next to a gone asset must fail the sync and keep the release unscanned.
+    // A temporary failure fails the sync and leaves its release unscanned,
+    // but the other release is stored and served.
     #[tokio::test]
-    async fn should_fail_apk_sync_and_keep_release_unscanned_when_asset_gone_and_other_fails() {
+    async fn should_store_other_apk_release_and_keep_failing_release_unscanned() {
+        use crate::domain::prelude::ApkRepositoryReader;
+
         let storage = create_test_storage().await;
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor.expect_extract_metadata().returning(|path| {
+            let id = id_of(path);
+            Box::pin(async move { Ok(gone_test_apk(id, 0).metadata) })
+        });
         let svc = apk_service(
             &storage,
-            apk_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]),
-            MockApkMetadataExtractor::new(),
+            apk_gone_source(&[
+                (100, Fetch::Gone),
+                (101, Fetch::Fails),
+                (200, Fetch::Healthy),
+            ]),
+            extractor,
         );
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
         );
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![2]
+        );
         assert!(
-            scanned_release_ids(&storage, ReleaseKind::Apk)
+            storage
+                .find_apk_package_by_asset_id(101)
                 .await
-                .is_empty()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            svc.apk_package("x86_64", "pkg-200-1.0.0-r0.apk")
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 
