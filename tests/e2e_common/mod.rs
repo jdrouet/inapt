@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail};
 use bollard::container::LogOutput;
 use bollard::models::NetworkCreateRequest;
 use bollard::query_parameters::{
-    BuildImageOptions, CreateImageOptions, LogsOptions, RemoveContainerOptions, RemoveImageOptions,
-    WaitContainerOptions,
+    BuildImageOptions, CreateImageOptions, InspectImageOptions, LogsOptions,
+    RemoveContainerOptions, RemoveImageOptions, WaitContainerOptions,
 };
 use bollard::{Docker, body_full};
 use bytes::Bytes;
@@ -14,9 +14,17 @@ use futures::{Stream, StreamExt};
 use std::time::Duration;
 use walkdir::WalkDir;
 
-/// Per-process image tag, so concurrent test processes never build or remove the same tag.
+/// Image tag from `INAPT_E2E_IMAGE`, an empty value counting as unset.
+fn prebuilt_image() -> Option<String> {
+    std::env::var("INAPT_E2E_IMAGE")
+        .ok()
+        .filter(|tag| !tag.is_empty())
+}
+
+/// Per-process tag, so concurrent test processes never build or remove the same tag.
+/// CI sets `INAPT_E2E_IMAGE` to an image it built from the e2e Dockerfile; that image is shared and kept.
 pub fn inapt_image() -> String {
-    format!("inapt-e2e-test:{}", std::process::id())
+    prebuilt_image().unwrap_or_else(|| format!("inapt-e2e-test:{}", std::process::id()))
 }
 
 struct ImageUsers {
@@ -37,12 +45,25 @@ pub async fn acquire_inapt_image(docker: &Docker) -> Result<()> {
         bail!("inapt image build failed earlier in this run: {err}");
     }
     if state.users == 0
-        && let Err(err) = build_inapt_image(docker).await
+        && let Err(err) = prepare_inapt_image(docker).await
     {
         state.build_error = Some(format!("{err:#}"));
         return Err(err);
     }
     state.users += 1;
+    Ok(())
+}
+
+async fn prepare_inapt_image(docker: &Docker) -> Result<()> {
+    if prebuilt_image().is_none() {
+        return build_inapt_image(docker).await;
+    }
+    let tag = inapt_image();
+    docker
+        .inspect_image(&tag, None::<InspectImageOptions>)
+        .await
+        .with_context(|| format!("INAPT_E2E_IMAGE {tag} not found"))?;
+    println!("Using prebuilt inapt image {tag}");
     Ok(())
 }
 
@@ -302,7 +323,7 @@ pub async fn cleanup(
         .users
         .checked_sub(1)
         .expect("cleanup without acquire_inapt_image");
-    if state.users == 0 {
+    if state.users == 0 && prebuilt_image().is_none() {
         let image = inapt_image();
         let res = docker
             .remove_image(&image, None::<RemoveImageOptions>, None)
