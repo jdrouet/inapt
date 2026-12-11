@@ -381,4 +381,100 @@ path = "/tmp/inapt.db"
             assert!(format!("{err:#}").contains(&needle), "{section}: {err:#}");
         }
     }
+
+    async fn get(url: &str) -> reqwest::Response {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match reqwest::get(url).await {
+                    Ok(response) => return response,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("server did not answer")
+    }
+
+    #[tokio::test]
+    async fn should_serve_stored_packages_when_built_over_a_stale_stored_release() {
+        use sha2::Digest;
+
+        use crate::domain::entity::ReleaseMetadata;
+        use crate::domain::prelude::{PackageStore, ReleaseIdentifier, ReleaseStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::adapter_sqlite::SqliteStorage::new(dir.path().join("inapt.db"))
+            .await
+            .unwrap();
+        storage
+            .insert_release(ReleaseMetadata {
+                origin: "origin".into(),
+                label: "label".into(),
+                suite: "stable".into(),
+                version: "0.1.0".into(),
+                codename: "cucumber".into(),
+                date: chrono::Utc::now(),
+                architectures: vec![],
+                components: vec!["main".into()],
+                description: "description".into(),
+                translation: Default::default(),
+            })
+            .await
+            .unwrap();
+        let package = crate::adapter_sqlite::tests::create_test_package(1, 1);
+        let scanned = ReleaseIdentifier {
+            repo_owner: "owner".into(),
+            repo_name: "repo".into(),
+            release_id: 1,
+        };
+        storage
+            .insert_scanned_packages(&[scanned], &[package])
+            .await
+            .unwrap();
+        drop(storage);
+
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir_path = dir.path().display();
+        let config: Config = toml::from_str(&format!(
+            r#"
+[http_server]
+address = "127.0.0.1"
+port = {port}
+[pgp_cipher]
+private_key_path = "{dir_path}/pgp.pem"
+[rsa_signer]
+private_key_path = "{dir_path}/rsa.pem"
+[sqlite]
+path = "{dir_path}/inapt.db"
+"#
+        ))
+        .unwrap();
+        let app = config.build().await.unwrap();
+
+        // The worker's first tick would rebuild the Release and hide a missing startup rebuild.
+        let _ = app.worker.shutdown().await;
+        tokio::spawn(app.http_server.run());
+
+        let base = format!("http://127.0.0.1:{port}/dists/stable");
+        let release = get(&format!("{base}/Release")).await;
+        assert_eq!(release.status().as_u16(), 200, "served Release");
+        let release = release.text().await.unwrap();
+        let packages = get(&format!("{base}/main/binary-amd64/Packages")).await;
+        assert_eq!(packages.status().as_u16(), 200, "served Packages");
+        let packages = packages.bytes().await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&packages).contains("Package: test-package\n"),
+            "{packages:?}"
+        );
+        let line = format!(
+            "{} {} main/binary-amd64/Packages",
+            hex::encode(sha2::Sha256::digest(&packages)),
+            packages.len()
+        );
+        assert!(release.contains(&line), "{line}\n{release}");
+    }
 }
