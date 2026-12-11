@@ -370,10 +370,6 @@ pub struct TranslationMetadata {
 }
 
 impl TranslationMetadata {
-    pub fn from_architectures(architectures: &[ArchitectureMetadata]) -> std::io::Result<Self> {
-        Ok(Self::from_index(&translation_index(architectures)?))
-    }
-
     fn from_index(file: &IndexFile) -> Self {
         let (plain_md5, plain_sha256, plain_size) = checksums(&file.plain);
         let (compressed_md5, compressed_sha256, compressed_size) = checksums(&file.compressed);

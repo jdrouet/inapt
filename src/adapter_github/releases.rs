@@ -484,8 +484,8 @@ mod tests {
 
         let mut releases = MockReleaseStore::new();
         releases
-            .expect_find_latest_release()
-            .returning(|| Box::pin(async { None }));
+            .expect_has_release()
+            .returning(|| Box::pin(async { Ok(false) }));
         releases
             .expect_insert_release()
             .returning(|_| Box::pin(async { Ok(()) }));

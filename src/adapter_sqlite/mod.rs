@@ -1,38 +1,13 @@
-use std::borrow::Cow;
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use chrono::Utc;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteRow};
 use sqlx::{FromRow, Row, SqlitePool};
-use tokio::sync::RwLock;
 
 use crate::domain::entity::{
     ApkAsset, ApkMetadata, ApkPackage, ArchitectureMetadata, DebAsset, FileMetadata, Package,
-    PackageControl, PackageMetadata, ReleaseMetadata, TranslationMetadata,
+    PackageControl, PackageMetadata, ReleaseMetadata,
 };
 
-const SQL_SELECT_LATEST_RELEASE_METADATA: &str = r#"
-    SELECT id, origin, label, suite, version, codename, date, components, description
-    FROM release_metadata
-    ORDER BY created_at DESC
-    LIMIT 1
-"#;
-
-const SQL_SELECT_ARCHITECTURE_METADATA: &str = r#"
-    SELECT name, plain_md5, plain_sha256, plain_size,
-           compressed_md5, compressed_sha256, compressed_size
-    FROM architecture_metadata
-    WHERE release_metadata_id = ?
-"#;
-
-const SQL_SELECT_PACKAGES_BY_ARCHITECTURES: &str = r#"
-    SELECT id, release_id, repo_owner, repo_name, filename, url, size, sha256,
-           pkg_name, pkg_version, pkg_section, pkg_priority, pkg_architecture,
-           pkg_maintainer, pkg_description, pkg_others, file_size, file_sha256
-    FROM deb_assets
-    WHERE pkg_architecture IN (
-"#;
+const SQL_SELECT_HAS_RELEASE: &str = "SELECT EXISTS(SELECT 1 FROM release_metadata)";
 
 const SQL_INSERT_RELEASE_METADATA: &str = r#"
     INSERT INTO release_metadata (origin, label, suite, version, codename, date, components, description, created_at)
@@ -64,7 +39,7 @@ const SQL_SELECT_DEB_ASSET_BY_ID: &str = r#"
     FROM deb_assets WHERE id = ?
 "#;
 
-// The id order makes the highest asset id win a duplicate name+version, like the reload query.
+// The id order makes the highest asset id win a duplicate name+version.
 const SQL_SELECT_ALL_DEB_ASSETS: &str = r#"
     SELECT id, release_id, repo_owner, repo_name, filename, url, size, sha256,
            pkg_name, pkg_version, pkg_section, pkg_priority, pkg_architecture,
@@ -102,73 +77,6 @@ struct SqliteWrapper<T>(T);
 impl<T> SqliteWrapper<T> {
     fn into_inner(self) -> T {
         self.0
-    }
-}
-
-struct ReleaseMetadataRow {
-    id: i64,
-    origin: String,
-    label: String,
-    suite: String,
-    version: String,
-    codename: String,
-    date: String,
-    components: String,
-    description: String,
-}
-
-impl<'r> FromRow<'r, SqliteRow> for SqliteWrapper<ReleaseMetadataRow> {
-    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(SqliteWrapper(ReleaseMetadataRow {
-            id: row.try_get("id")?,
-            origin: row.try_get("origin")?,
-            label: row.try_get("label")?,
-            suite: row.try_get("suite")?,
-            version: row.try_get("version")?,
-            codename: row.try_get("codename")?,
-            date: row.try_get("date")?,
-            components: row.try_get("components")?,
-            description: row.try_get("description")?,
-        }))
-    }
-}
-
-struct ArchitectureMetadataRow {
-    name: String,
-    plain_md5: String,
-    plain_sha256: String,
-    plain_size: i64,
-    compressed_md5: String,
-    compressed_sha256: String,
-    compressed_size: i64,
-}
-
-impl<'r> FromRow<'r, SqliteRow> for SqliteWrapper<ArchitectureMetadataRow> {
-    fn from_row(row: &'r SqliteRow) -> Result<Self, sqlx::Error> {
-        Ok(SqliteWrapper(ArchitectureMetadataRow {
-            name: row.try_get("name")?,
-            plain_md5: row.try_get("plain_md5")?,
-            plain_sha256: row.try_get("plain_sha256")?,
-            plain_size: row.try_get("plain_size")?,
-            compressed_md5: row.try_get("compressed_md5")?,
-            compressed_sha256: row.try_get("compressed_sha256")?,
-            compressed_size: row.try_get("compressed_size")?,
-        }))
-    }
-}
-
-impl ArchitectureMetadataRow {
-    fn into_metadata(self, packages: Vec<Package>) -> ArchitectureMetadata {
-        ArchitectureMetadata {
-            name: self.name,
-            plain_md5: self.plain_md5,
-            plain_sha256: self.plain_sha256,
-            plain_size: self.plain_size as u64,
-            compressed_md5: self.compressed_md5,
-            compressed_sha256: self.compressed_sha256,
-            compressed_size: self.compressed_size as u64,
-            packages,
-        }
     }
 }
 
@@ -260,8 +168,6 @@ impl Config {
 #[derive(Clone, Debug)]
 pub(crate) struct SqliteStorage {
     pool: SqlitePool,
-    // Cache for ReleaseMetadata to avoid rebuilding on every request
-    release_cache: Arc<RwLock<Option<ReleaseMetadata>>>,
 }
 
 impl SqliteStorage {
@@ -283,145 +189,7 @@ impl SqliteStorage {
 
         sqlx::migrate!("./migrations").run(&pool).await?;
 
-        let cached_release = Self::load_latest_release_from_db(&pool).await?;
-
-        Ok(Self {
-            pool,
-            release_cache: Arc::new(RwLock::new(cached_release)),
-        })
-    }
-
-    #[tracing::instrument(
-        skip(pool),
-        fields(
-            db.system = "sqlite",
-            db.statement = SQL_SELECT_LATEST_RELEASE_METADATA,
-            span.type = "sql",
-            otel.kind = "client"
-        )
-    )]
-    async fn fetch_latest_release_metadata_row(
-        pool: &SqlitePool,
-    ) -> anyhow::Result<Option<ReleaseMetadataRow>> {
-        let result = sqlx::query_as::<_, SqliteWrapper<ReleaseMetadataRow>>(
-            SQL_SELECT_LATEST_RELEASE_METADATA,
-        )
-        .fetch_optional(pool)
-        .await?;
-
-        Ok(result.map(|w| w.into_inner()))
-    }
-
-    #[tracing::instrument(
-        skip(pool),
-        fields(
-            db.system = "sqlite",
-            db.statement = SQL_SELECT_ARCHITECTURE_METADATA,
-            span.type = "sql",
-            otel.kind = "client"
-        )
-    )]
-    async fn fetch_architecture_metadata_rows(
-        pool: &SqlitePool,
-        release_metadata_id: i64,
-    ) -> anyhow::Result<Vec<ArchitectureMetadataRow>> {
-        let rows: Vec<SqliteWrapper<ArchitectureMetadataRow>> =
-            sqlx::query_as(SQL_SELECT_ARCHITECTURE_METADATA)
-                .bind(release_metadata_id)
-                .fetch_all(pool)
-                .await?;
-
-        Ok(rows.into_iter().map(|w| w.into_inner()).collect())
-    }
-
-    #[tracing::instrument(
-        skip(pool, arch_names),
-        fields(
-            db.system = "sqlite",
-            db.statement = SQL_SELECT_PACKAGES_BY_ARCHITECTURES,
-            span.type = "sql",
-            otel.kind = "client"
-        )
-    )]
-    async fn fetch_packages_by_architectures(
-        pool: &SqlitePool,
-        arch_names: &[&str],
-    ) -> anyhow::Result<HashMap<String, Vec<Package>>> {
-        if arch_names.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let mut query_builder = sqlx::QueryBuilder::new(SQL_SELECT_PACKAGES_BY_ARCHITECTURES);
-
-        let mut separated = query_builder.separated(", ");
-        for name in arch_names {
-            separated.push_bind(*name);
-        }
-        // Order and dedup must reproduce the hashes stored at sync time: the builder sorts
-        // by name then version, and the highest asset id wins a duplicate.
-        separated.push_unseparated(") ORDER BY pkg_name, pkg_version, id");
-
-        let all_packages: Vec<SqliteWrapper<Package>> =
-            query_builder.build_query_as().fetch_all(pool).await?;
-
-        let mut map: HashMap<String, Vec<Package>> = HashMap::new();
-        for pkg in all_packages {
-            let pkg = pkg.into_inner();
-            let list = map
-                .entry(pkg.metadata.control.architecture.clone())
-                .or_default();
-            match list.last_mut() {
-                Some(last)
-                    if last.metadata.control.package == pkg.metadata.control.package
-                        && last.metadata.control.version == pkg.metadata.control.version =>
-                {
-                    *last = pkg;
-                }
-                _ => list.push(pkg),
-            }
-        }
-        Ok(map)
-    }
-
-    async fn load_latest_release_from_db(
-        pool: &SqlitePool,
-    ) -> anyhow::Result<Option<ReleaseMetadata>> {
-        let Some(release_row) = Self::fetch_latest_release_metadata_row(pool).await? else {
-            return Ok(None);
-        };
-
-        let arch_rows = Self::fetch_architecture_metadata_rows(pool, release_row.id).await?;
-
-        // One query for all architectures, not one per architecture.
-        let arch_names: Vec<&str> = arch_rows.iter().map(|r| r.name.as_str()).collect();
-        let packages_by_arch = Self::fetch_packages_by_architectures(pool, &arch_names).await?;
-
-        let architectures: Vec<ArchitectureMetadata> = arch_rows
-            .into_iter()
-            .map(|row| {
-                let packages = packages_by_arch.get(&row.name).cloned().unwrap_or_default();
-                row.into_metadata(packages)
-            })
-            .collect();
-
-        let date = chrono::DateTime::parse_from_rfc3339(&release_row.date)
-            .map_err(|err| anyhow::anyhow!("invalid date format in database: {err}"))?
-            .with_timezone(&Utc);
-
-        let translation = TranslationMetadata::from_architectures(&architectures)?;
-
-        Ok(Some(ReleaseMetadata {
-            origin: Cow::Owned(release_row.origin),
-            label: Cow::Owned(release_row.label),
-            suite: Cow::Owned(release_row.suite),
-            version: Cow::Owned(release_row.version),
-            codename: Cow::Owned(release_row.codename),
-            date,
-            architectures,
-            components: serde_json::from_str(&release_row.components)?,
-            description: Cow::Owned(release_row.description),
-            translation,
-        }))
+        Ok(Self { pool })
     }
 
     #[tracing::instrument(
@@ -822,13 +590,22 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
             .await
             .context("saving release metadata")?;
 
-        let mut cache = self.release_cache.write().await;
-        *cache = Some(entry);
         Ok(())
     }
 
-    async fn find_latest_release(&self) -> Option<ReleaseMetadata> {
-        self.release_cache.read().await.clone()
+    #[tracing::instrument(
+        skip(self),
+        fields(
+            db.system = "sqlite",
+            db.statement = SQL_SELECT_HAS_RELEASE,
+            span.type = "sql",
+            otel.kind = "client"
+        )
+    )]
+    async fn has_release(&self) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>(SQL_SELECT_HAS_RELEASE)
+            .fetch_one(&self.pool)
+            .await?)
     }
 }
 
@@ -836,11 +613,11 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
 pub(crate) mod tests {
     use std::collections::HashMap;
     use std::marker::PhantomData;
+    use std::sync::Arc;
 
     use sha2::Digest;
 
     use super::*;
-    use crate::domain::entity::TranslationEntry;
     use crate::domain::prelude::{
         ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
         MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
@@ -851,6 +628,13 @@ pub(crate) mod tests {
         let temp_dir = temp_file::empty();
         let db_path = temp_dir.path().with_extension("db");
         SqliteStorage::new(&db_path).await.unwrap()
+    }
+
+    async fn row_count(storage: &SqliteStorage, table: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap()
     }
 
     pub(crate) fn create_test_package(asset_id: u64, release_id: u64) -> Package {
@@ -1036,42 +820,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn should_reload_translation_metadata_with_lowest_architecture_description() {
-        let temp = temp_file::empty();
-        let db_path = temp.path().with_extension("db");
-        let package = |asset_id: u64, arch: &str, description: &str| {
-            let mut package = create_test_package(asset_id, 1);
-            package.metadata.control.package = "tool".to_string();
-            package.metadata.control.architecture = arch.to_string();
-            package.metadata.control.description = vec![description.to_string()];
-            package.asset.filename = format!("tool_1.0.0_{arch}.deb");
-            package
-        };
-        let amd64 = package(1, "amd64", "Amd64 tool");
-        let arm64 = package(2, "arm64", "Arm64 tool");
-        let architecture = |name: &str| ArchitectureMetadata {
-            name: name.to_string(),
-            plain_md5: "md5".to_string(),
-            plain_sha256: "sha".to_string(),
-            plain_size: 1,
-            compressed_md5: "md5".to_string(),
-            compressed_sha256: "sha".to_string(),
-            compressed_size: 1,
-            packages: vec![],
-        };
+    async fn should_report_stored_release_when_storage_reopened() {
+        let temp_dir = temp_file::empty();
+        let db_path = temp_dir.path().with_extension("db");
+
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
-            storage
-                .insert_scanned_packages(
-                    &[ReleaseIdentifier {
-                        repo_owner: "owner".into(),
-                        repo_name: "repo".into(),
-                        release_id: 1,
-                    }],
-                    &[amd64.clone(), arm64],
-                )
-                .await
-                .unwrap();
+            assert!(!storage.has_release().await.unwrap());
+
             storage
                 .insert_release(ReleaseMetadata {
                     origin: "Test".into(),
@@ -1080,138 +836,22 @@ pub(crate) mod tests {
                     version: "1.0".into(),
                     codename: "test".into(),
                     date: Utc::now(),
-                    architectures: vec![architecture("arm64"), architecture("amd64")],
+                    architectures: vec![],
                     components: vec!["main".to_string()],
                     description: "Test repo".into(),
                     translation: Default::default(),
                 })
                 .await
                 .unwrap();
+            assert!(storage.has_release().await.unwrap());
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let reloaded = storage.find_latest_release().await.unwrap();
-
-        let expected = TranslationEntry {
-            package: "tool".into(),
-            description_md5: amd64.metadata.control.description_md5(),
-            description: vec!["Amd64 tool".into()],
-        }
-        .to_string();
-        assert_eq!(
-            reloaded.translation.plain_sha256,
-            hex::encode(sha2::Sha256::digest(expected.as_bytes()))
-        );
-        assert_eq!(reloaded.translation.plain_size, expected.len() as u64);
+        assert!(storage.has_release().await.unwrap());
     }
 
     #[tokio::test]
-    async fn should_persist_release_metadata_when_storage_reopened() {
-        let temp_dir = temp_file::empty();
-        let db_path = temp_dir.path().with_extension("db");
-
-        {
-            let storage = SqliteStorage::new(&db_path).await.unwrap();
-
-            let release = storage.find_latest_release().await;
-            assert!(release.is_none());
-
-            let metadata = ReleaseMetadata {
-                origin: "Test".into(),
-                label: "TestLabel".into(),
-                suite: "stable".into(),
-                version: "1.0".into(),
-                codename: "test".into(),
-                date: chrono::DateTime::parse_from_rfc3339("2025-01-21T00:00:00Z")
-                    .unwrap()
-                    .with_timezone(&Utc),
-                architectures: vec![ArchitectureMetadata {
-                    name: "amd64".to_string(),
-                    plain_md5: "abc123".to_string(),
-                    plain_sha256: "def456".to_string(),
-                    plain_size: 1000,
-                    compressed_md5: "ghi789".to_string(),
-                    compressed_sha256: "jkl012".to_string(),
-                    compressed_size: 500,
-                    packages: vec![],
-                }],
-                components: vec!["main".to_string()],
-                description: "Test repo".into(),
-                translation: Default::default(),
-            };
-            storage.insert_release(metadata).await.unwrap();
-
-            let found = storage.find_latest_release().await;
-            assert!(found.is_some());
-            assert_eq!(found.as_ref().unwrap().origin, "Test");
-        }
-
-        // A fresh instance must load the release from the database, not from the cache.
-        {
-            let storage = SqliteStorage::new(&db_path).await.unwrap();
-
-            let found = storage.find_latest_release().await;
-            assert!(found.is_some());
-            let found = found.unwrap();
-            assert_eq!(found.origin, "Test");
-            assert_eq!(found.label, "TestLabel");
-            assert_eq!(found.suite, "stable");
-            assert_eq!(found.version, "1.0");
-            assert_eq!(found.codename, "test");
-            assert_eq!(found.components, vec!["main".to_string()]);
-            assert_eq!(found.description, "Test repo");
-
-            assert_eq!(found.architectures.len(), 1);
-            let arch = &found.architectures[0];
-            assert_eq!(arch.name, "amd64");
-            assert_eq!(arch.plain_md5, "abc123");
-            assert_eq!(arch.plain_sha256, "def456");
-            assert_eq!(arch.plain_size, 1000);
-            assert_eq!(arch.compressed_md5, "ghi789");
-            assert_eq!(arch.compressed_sha256, "jkl012");
-            assert_eq!(arch.compressed_size, 500);
-        }
-    }
-
-    #[tokio::test]
-    async fn should_return_latest_release_when_multiple_inserted() {
-        let storage = create_test_storage().await;
-
-        let metadata1 = ReleaseMetadata {
-            origin: "First".into(),
-            label: "First".into(),
-            suite: "stable".into(),
-            version: "1.0".into(),
-            codename: "first".into(),
-            date: Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "First release".into(),
-            translation: Default::default(),
-        };
-        storage.insert_release(metadata1).await.unwrap();
-
-        let metadata2 = ReleaseMetadata {
-            origin: "Second".into(),
-            label: "Second".into(),
-            suite: "stable".into(),
-            version: "2.0".into(),
-            codename: "second".into(),
-            date: Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "Second release".into(),
-            translation: Default::default(),
-        };
-        storage.insert_release(metadata2).await.unwrap();
-
-        let found = storage.find_latest_release().await;
-        assert!(found.is_some());
-        assert_eq!(found.unwrap().origin, "Second");
-    }
-
-    #[tokio::test]
-    async fn should_keep_latest_release_when_packages_inserted() {
+    async fn should_keep_release_when_packages_inserted() {
         use crate::domain::prelude::ReleaseIdentifier;
 
         let storage = create_test_storage().await;
@@ -1244,8 +884,7 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_eq!(storage.list_all_packages().await.unwrap().len(), 1);
-        let found = storage.find_latest_release().await;
-        assert_eq!(found.unwrap().origin, "Previous");
+        assert_eq!(row_count(&storage, "release_metadata").await, 1);
     }
 
     #[tokio::test]
@@ -1302,14 +941,13 @@ pub(crate) mod tests {
             assert!(format!("{err:#}").contains("disk refused"));
             assert!(format!("{err:#}").contains("saving release metadata"));
 
-            let found = storage.find_latest_release().await.unwrap();
-            assert_eq!(found.origin, "Previous");
+            assert_eq!(row_count(&storage, "release_metadata").await, 1);
+            assert_eq!(row_count(&storage, "architecture_metadata").await, 0);
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let found = storage.find_latest_release().await.unwrap();
-        assert_eq!(found.origin, "Previous");
-        assert!(found.architectures.is_empty());
+        assert_eq!(row_count(&storage, "release_metadata").await, 1);
+        assert_eq!(row_count(&storage, "architecture_metadata").await, 0);
     }
 
     fn create_test_apk_package(asset_id: u64, release_id: u64) -> ApkPackage {
@@ -1733,7 +1371,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        assert!(storage.find_latest_release().await.is_none());
+        assert!(!storage.has_release().await.unwrap());
     }
 
     #[tokio::test]
@@ -1753,7 +1391,7 @@ pub(crate) mod tests {
         }
 
         let storage = SqliteStorage::new(&db_path).await.unwrap();
-        let before = storage.find_latest_release().await;
+        let before = row_count(&storage, "release_metadata").await;
         sqlx::query(
             "CREATE TRIGGER refuse_arch BEFORE INSERT ON architecture_metadata \
              BEGIN SELECT RAISE(ABORT, 'disk refused'); END",
@@ -1770,10 +1408,7 @@ pub(crate) mod tests {
         let message = format!("{err:#}");
         assert!(message.contains("disk refused"), "{message}");
         assert!(message.contains("saving release metadata"), "{message}");
-        assert_eq!(
-            format!("{:?}", storage.find_latest_release().await),
-            format!("{before:?}")
-        );
+        assert_eq!(row_count(&storage, "release_metadata").await, before);
     }
 
     fn apk_service(
