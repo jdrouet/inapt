@@ -240,16 +240,19 @@ mod tests {
         assert_eq!(err.message, "hash not found");
     }
 
-    #[derive(Clone)]
-    struct NoPgp;
+    // Counts signatures so a test can prove requests never sign.
+    #[derive(Clone, Default)]
+    struct CountingPgp(Arc<std::sync::atomic::AtomicUsize>);
 
-    impl PGPCipher for NoPgp {
-        fn sign(&self, _data: &str) -> anyhow::Result<String> {
-            unreachable!("Release and by-hash requests are not signed")
+    impl PGPCipher for CountingPgp {
+        fn sign(&self, data: &str) -> anyhow::Result<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("detached:{data}"))
         }
 
-        fn sign_cleartext(&self, _data: &str) -> anyhow::Result<String> {
-            unreachable!("Release and by-hash requests are not signed")
+        fn sign_cleartext(&self, data: &str) -> anyhow::Result<String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("cleartext:{data}"))
         }
     }
 
@@ -318,7 +321,7 @@ mod tests {
         MockPackageSource,
         SqliteStorage,
         MockDebMetadataExtractor,
-        NoPgp,
+        CountingPgp,
         SqliteStorage,
         SqliteStorage,
     >;
@@ -338,7 +341,7 @@ mod tests {
             package_source: mock_source(),
             release_storage: storage.clone(),
             deb_extractor: mock_extractor(),
-            pgp_cipher: NoPgp,
+            pgp_cipher: CountingPgp::default(),
             release_tracker: storage.clone(),
             package_store: storage.clone(),
             snapshot: Default::default(),

@@ -1563,7 +1563,7 @@ mod tests {
             package_source: MockPackageSource::new(),
             release_storage: storage.clone(),
             deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
+            pgp_cipher: MockPGPCipher::signing(),
             release_tracker: storage.clone(),
             package_store: storage.clone(),
             snapshot: Default::default(),
@@ -1713,6 +1713,17 @@ mod tests {
         let release = svc.release_metadata().await.unwrap().unwrap();
         assert_eq!(release.suite, "s");
         assert_eq!(release.codename, "c");
+
+        let snapshot = svc.snapshot().await.unwrap().unwrap();
+        assert!(snapshot.release.contains("Suite: s\n"));
+        assert_eq!(
+            snapshot.in_release,
+            format!("cleartext:{}", snapshot.release)
+        );
+        assert_eq!(
+            snapshot.release_gpg,
+            format!("detached:{}", snapshot.release)
+        );
     }
 
     #[tokio::test]

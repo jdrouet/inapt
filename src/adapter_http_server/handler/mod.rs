@@ -156,7 +156,9 @@ fn test_snapshot(description: &str) -> std::sync::Arc<crate::domain::entity::Rel
         description: "d".into(),
         translation: Default::default(),
     };
-    std::sync::Arc::new(ReleaseSnapshot::new(metadata).unwrap())
+    std::sync::Arc::new(
+        ReleaseSnapshot::new(metadata, &crate::domain::prelude::MockPGPCipher::signing()).unwrap(),
+    )
 }
 
 #[derive(Debug)]

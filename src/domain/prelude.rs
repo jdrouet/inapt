@@ -308,6 +308,21 @@ mockall::mock! {
     }
 }
 
+#[cfg(test)]
+impl MockPGPCipher {
+    /// A cipher whose output names the signed text.
+    pub fn signing() -> Self {
+        let mut cipher = Self::new();
+        cipher
+            .expect_sign()
+            .returning(|data| Ok(format!("detached:{data}")));
+        cipher
+            .expect_sign_cleartext()
+            .returning(|data| Ok(format!("cleartext:{data}")));
+        cipher
+    }
+}
+
 /// Synchronizes APK packages from upstream sources.
 pub trait ApkRepositoryWriter: Send + Sync + 'static {
     fn synchronize(&self) -> impl Future<Output = anyhow::Result<()>> + Send;
