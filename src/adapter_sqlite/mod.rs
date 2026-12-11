@@ -1833,23 +1833,35 @@ pub(crate) mod tests {
         };
 
         let mut svc = restart_service(&storage, repos.clone());
-        svc.package_source = deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Fails)]);
+        svc.package_source = deb_gone_source(&[
+            (100, Fetch::Gone),
+            (101, Fetch::Fails),
+            (200, Fetch::Healthy),
+        ]);
+        svc.deb_extractor = extractor();
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
         );
-        assert!(
-            scanned_release_ids(&storage, ReleaseKind::Deb)
-                .await
-                .is_empty()
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![2]
         );
+        let served = String::from_utf8(
+            svc.snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .packages("amd64")
+                .unwrap()
+                .plain
+                .clone(),
+        )
+        .unwrap();
+        assert!(served.contains("Package: pkg-200\n"));
 
         let mut svc = restart_service(&storage, repos.clone());
-        svc.package_source = deb_gone_source(&[
-            (100, Fetch::Gone),
-            (101, Fetch::Healthy),
-            (200, Fetch::Healthy),
-        ]);
+        svc.package_source = deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Healthy)]);
         svc.deb_extractor = extractor();
         svc.synchronize()
             .await
