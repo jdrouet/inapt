@@ -94,7 +94,6 @@ mod tests {
         AptRepositoryWriter, ArchitectureHashMatch, MockApkRepositoryService,
         MockAptRepositoryService, MockDebMetadataExtractor, MockPackageSource, MockPackageStore,
         MockReleaseStore, MockReleaseTracker, PGPCipher, PackageStore, ReleaseIdentifier,
-        ReleaseKind, ReleaseTracker,
     };
     use crate::domain::{AptRepositoryService, Config};
 
@@ -430,24 +429,20 @@ mod tests {
         let db_path = temp.path().with_extension("db");
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
+            let alpha = ["Alpha tool", "Long alpha line"];
             storage
-                .mark_releases_scanned(
-                    ReleaseKind::Deb,
+                .insert_scanned_packages(
                     &[ReleaseIdentifier {
                         repo_owner: "owner".into(),
                         repo_name: "repo".into(),
                         release_id: 1,
                     }],
+                    &[
+                        package(1, "alpha", "amd64", &alpha),
+                        package(2, "alpha", "arm64", &alpha),
+                        package(3, "zeta", "amd64", &["Zeta tool"]),
+                    ],
                 )
-                .await
-                .unwrap();
-            let alpha = ["Alpha tool", "Long alpha line"];
-            storage
-                .insert_packages(&[
-                    package(1, "alpha", "amd64", &alpha),
-                    package(2, "alpha", "arm64", &alpha),
-                    package(3, "zeta", "amd64", &["Zeta tool"]),
-                ])
                 .await
                 .unwrap();
             service(&storage).synchronize().await.unwrap();
