@@ -33,7 +33,7 @@ pub(crate) fn gzip(data: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-/// Records a download failure and decides whether to give up on the asset. Returns `true`
+/// Records a download or read failure and decides whether to give up on the asset. Returns `true`
 /// once the release has been failing for `give_up_after`, so the caller publishes without it.
 async fn give_up_on_failure<C: prelude::Clock>(
     tracker: &impl prelude::ReleaseTracker,
@@ -53,7 +53,7 @@ async fn give_up_on_failure<C: prelude::Clock>(
             release_id = release.release_id,
             asset = %asset,
             error = ?err,
-            "unable to download asset, leaving release unscanned"
+            "unable to download or read asset, leaving release unscanned"
         );
         return Ok(false);
     }
@@ -92,8 +92,8 @@ where
     RT: prelude::ReleaseTracker,
     APKS: prelude::ApkPackageStore,
 {
-    /// Downloads and reads an asset. `Err` means only that the download failed, so the
-    /// caller leaves just that release unscanned.
+    /// Downloads and reads an asset. `Err` means the download or read failed; the caller
+    /// leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
         fields(
@@ -121,16 +121,15 @@ where
             );
             return Ok(None);
         };
-        match self.apk_extractor.extract_metadata(apk_file.path()).await {
-            Ok(metadata) => Ok(Some(entity::ApkPackage { metadata, asset })),
-            Err(err) => {
-                tracing::warn!(error = ?err, "unable to extract apk metadata");
-                Ok(None)
-            }
-        }
+        let metadata = self
+            .apk_extractor
+            .extract_metadata(apk_file.path())
+            .await
+            .with_context(|| format!("unable to extract metadata from {}", asset.filename))?;
+        Ok(Some(entity::ApkPackage { metadata, asset }))
     }
 
-    /// `Err` aborts the repository. `Ok` holds one download error per release left unscanned.
+    /// `Err` aborts the repository. `Ok` holds one download or read error per release left unscanned.
     #[tracing::instrument(skip(self))]
     async fn synchronize_apk_repo(&self, repo: &str) -> anyhow::Result<Vec<anyhow::Error>> {
         tracing::info!("streaming apk releases for incremental sync");
@@ -461,7 +460,7 @@ where
     RT: prelude::ReleaseTracker,
     PKS: prelude::PackageStore,
 {
-    /// `Err` means only that the download failed, since the store lookup returns no error, so
+    /// `Err` means the download or read failed, since the store lookup returns no error;
     /// the caller leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
@@ -499,13 +498,12 @@ where
             );
             return Ok(None);
         };
-        match self.deb_extractor.extract_metadata(deb_file.path()).await {
-            Ok(metadata) => Ok(Some(entity::Package { metadata, asset })),
-            Err(err) => {
-                tracing::warn!(error = ?err, "unable to extract metadata");
-                Ok(None)
-            }
-        }
+        let metadata = self
+            .deb_extractor
+            .extract_metadata(deb_file.path())
+            .await
+            .with_context(|| format!("unable to extract metadata from {}", asset.filename))?;
+        Ok(Some(entity::Package { metadata, asset }))
     }
 
     /// Rebuilds a stored Release from stored packages and the current config, so served
@@ -531,7 +529,7 @@ where
         Ok(())
     }
 
-    /// `Err` aborts the repository. `Ok` holds one download error per release left unscanned.
+    /// `Err` aborts the repository. `Ok` holds one download or read error per release left unscanned.
     #[tracing::instrument(skip(self))]
     async fn synchronize_repo(&self, repo: &str) -> anyhow::Result<Vec<anyhow::Error>> {
         tracing::info!("streaming releases for incremental sync");
@@ -1820,7 +1818,7 @@ SHA256:
                 assert_eq!(*scanned.lock().unwrap(), HashSet::from([2]));
                 assert!(errors.is_empty(), "{text}");
                 assert!(
-                    text.contains("unable to download asset, leaving release unscanned"),
+                    text.contains("unable to download or read asset, leaving release unscanned"),
                     "{text}"
                 );
             }

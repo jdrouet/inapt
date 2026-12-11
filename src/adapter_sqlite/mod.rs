@@ -1759,6 +1759,7 @@ pub(crate) mod tests {
     enum Fetch {
         Gone,
         Fails,
+        Unreadable,
         Healthy,
     }
 
@@ -1766,6 +1767,9 @@ pub(crate) mod tests {
         match fetch {
             Fetch::Gone => Ok(None),
             Fetch::Fails => Err(anyhow::anyhow!("download failed")),
+            Fetch::Unreadable => Ok(Some(
+                temp_file::empty().with_contents(b"unreadable").unwrap(),
+            )),
             Fetch::Healthy => Ok(Some(
                 temp_file::empty()
                     .with_contents(id.to_string().as_bytes())
@@ -1806,6 +1810,10 @@ pub(crate) mod tests {
 
     fn id_of(path: &std::path::Path) -> u64 {
         std::fs::read_to_string(path).unwrap().parse().unwrap()
+    }
+
+    fn is_unreadable(path: &std::path::Path) -> bool {
+        std::fs::read_to_string(path).unwrap() == "unreadable"
     }
 
     fn deb_gone_source(fetches: &[(u64, Fetch)]) -> MockPackageSource {
@@ -1899,7 +1907,7 @@ pub(crate) mod tests {
         let text = logs.text();
         assert!(
             text.contains(
-                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101_1.0.0_amd64.deb"
+                "unable to download or read asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101_1.0.0_amd64.deb error=unable to download pkg-101_1.0.0_amd64.deb"
             ),
             "{text}"
         );
@@ -2025,6 +2033,9 @@ pub(crate) mod tests {
     fn gone_deb_extractor() -> MockDebMetadataExtractor {
         let mut extractor = MockDebMetadataExtractor::new();
         extractor.expect_extract_metadata().returning(|path| {
+            if is_unreadable(path) {
+                return Box::pin(async { Err(anyhow::anyhow!("not a package")) });
+            }
             let id = id_of(path);
             Box::pin(async move { Ok(gone_test_deb(id, 0).metadata) })
         });
@@ -2034,6 +2045,9 @@ pub(crate) mod tests {
     fn gone_apk_extractor() -> MockApkMetadataExtractor {
         let mut extractor = MockApkMetadataExtractor::new();
         extractor.expect_extract_metadata().returning(|path| {
+            if is_unreadable(path) {
+                return Box::pin(async { Err(anyhow::anyhow!("not a package")) });
+            }
             let id = id_of(path);
             Box::pin(async move { Ok(gone_test_apk(id, 0).metadata) })
         });
@@ -2116,7 +2130,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn assert_gave_up_on(text: &str, asset: &str) {
+    fn assert_gave_up_on(text: &str, asset: &str, cause: &str) {
         let errors: Vec<_> = text.lines().filter(|l| l.contains(" ERROR ")).collect();
         assert_eq!(errors.len(), 1, "{text}");
         assert!(
@@ -2125,120 +2139,232 @@ pub(crate) mod tests {
             )),
             "{text}"
         );
-        assert!(
-            errors[0].ends_with(&format!(
-                "error=unable to download {asset}: download failed"
-            )),
-            "{text}"
-        );
+        assert!(errors[0].ends_with(&format!("error={cause}")), "{text}");
     }
 
     #[tokio::test]
     async fn should_publish_deb_release_without_failing_asset_when_failing_for_the_limit() {
-        let logs = crate::tracing::testing::capture_logs();
-        let storage = create_test_storage().await;
-        let repos = vec!["owner/repo".to_string()];
-        storage
-            .record_failure(
-                ReleaseKind::Deb,
-                &restart_rel(1),
-                Utc::now() - chrono::Duration::days(8),
-            )
-            .await
-            .unwrap();
-
-        let mut svc = restart_service(&storage, repos.clone());
-        svc.package_source = deb_gone_source(&[
-            (100, Fetch::Healthy),
-            (101, Fetch::Fails),
-            (200, Fetch::Healthy),
-        ]);
-        svc.deb_extractor = gone_deb_extractor();
-        svc.synchronize()
-            .await
-            .expect("a given-up asset must not fail the sync");
-
-        assert_gave_up_on(&logs.text(), "pkg-101_1.0.0_amd64.deb");
-        assert_eq!(
-            scanned_release_ids(&storage, ReleaseKind::Deb).await,
-            vec![1, 2]
-        );
-        assert!(storage.find_package_by_asset_id(100).await.is_some());
-        assert!(storage.find_package_by_asset_id(200).await.is_some());
-        assert!(storage.find_package_by_asset_id(101).await.is_none());
-        let plain = String::from_utf8(
-            svc.snapshot()
+        let asset = "pkg-101_1.0.0_amd64.deb";
+        for (fetch, cause) in [
+            (
+                Fetch::Fails,
+                format!("unable to download {asset}: download failed"),
+            ),
+            (
+                Fetch::Unreadable,
+                format!("unable to extract metadata from {asset}: not a package"),
+            ),
+        ] {
+            let logs = crate::tracing::testing::capture_logs();
+            let storage = create_test_storage().await;
+            let repos = vec!["owner/repo".to_string()];
+            storage
+                .record_failure(
+                    ReleaseKind::Deb,
+                    &restart_rel(1),
+                    Utc::now() - chrono::Duration::days(8),
+                )
                 .await
-                .unwrap()
-                .unwrap()
-                .packages("amd64")
-                .unwrap()
-                .plain
-                .clone(),
-        )
-        .unwrap();
-        assert!(plain.contains("Package: pkg-100\n"));
-        assert!(plain.contains("Package: pkg-200\n"));
-        assert!(!plain.contains("pkg-101"));
-        assert_eq!(row_count(&storage, "release_failures").await, 0);
+                .unwrap();
 
-        let mut idle = deb_gone_source(&[]);
-        idle.expect_fetch_deb().never();
-        let mut svc = restart_service(&storage, repos);
-        svc.package_source = idle;
-        svc.synchronize().await.unwrap();
+            let mut svc = restart_service(&storage, repos.clone());
+            svc.package_source =
+                deb_gone_source(&[(100, Fetch::Healthy), (101, fetch), (200, Fetch::Healthy)]);
+            svc.deb_extractor = gone_deb_extractor();
+            svc.synchronize()
+                .await
+                .expect("a given-up asset must not fail the sync");
+
+            assert_gave_up_on(&logs.text(), asset, &cause);
+            assert_eq!(
+                scanned_release_ids(&storage, ReleaseKind::Deb).await,
+                vec![1, 2]
+            );
+            assert!(storage.find_package_by_asset_id(100).await.is_some());
+            assert!(storage.find_package_by_asset_id(200).await.is_some());
+            assert!(storage.find_package_by_asset_id(101).await.is_none());
+            let plain = String::from_utf8(
+                svc.snapshot()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .packages("amd64")
+                    .unwrap()
+                    .plain
+                    .clone(),
+            )
+            .unwrap();
+            assert!(plain.contains("Package: pkg-100\n"));
+            assert!(plain.contains("Package: pkg-200\n"));
+            assert!(!plain.contains("pkg-101"));
+            assert_eq!(row_count(&storage, "release_failures").await, 0);
+
+            let mut idle = deb_gone_source(&[]);
+            idle.expect_fetch_deb().never();
+            let mut svc = restart_service(&storage, repos);
+            svc.package_source = idle;
+            svc.synchronize().await.unwrap();
+        }
     }
 
     #[tokio::test]
     async fn should_publish_apk_release_without_failing_asset_when_failing_for_the_limit() {
+        let asset = "pkg-101-1.0.0-r0.apk";
+        for (fetch, cause) in [
+            (
+                Fetch::Fails,
+                format!("unable to download {asset}: download failed"),
+            ),
+            (
+                Fetch::Unreadable,
+                format!("unable to extract metadata from {asset}: not a package"),
+            ),
+        ] {
+            let logs = crate::tracing::testing::capture_logs();
+            let storage = create_test_storage().await;
+            storage
+                .record_failure(
+                    ReleaseKind::Apk,
+                    &restart_rel(1),
+                    Utc::now() - chrono::Duration::days(8),
+                )
+                .await
+                .unwrap();
+
+            apk_service(
+                &storage,
+                apk_gone_source(&[(100, Fetch::Healthy), (101, fetch), (200, Fetch::Healthy)]),
+                gone_apk_extractor(),
+            )
+            .synchronize()
+            .await
+            .expect("a given-up asset must not fail the sync");
+
+            assert_gave_up_on(&logs.text(), asset, &cause);
+            assert_eq!(
+                scanned_release_ids(&storage, ReleaseKind::Apk).await,
+                vec![1, 2]
+            );
+            for (id, stored) in [(100, true), (200, true), (101, false)] {
+                assert_eq!(
+                    storage
+                        .find_apk_package_by_asset_id(id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    stored,
+                    "asset {id}"
+                );
+            }
+            assert_eq!(row_count(&storage, "release_failures").await, 0);
+
+            let mut idle = apk_gone_source(&[]);
+            idle.expect_fetch_apk().never();
+            apk_service(&storage, idle, MockApkMetadataExtractor::new())
+                .synchronize()
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn should_retry_release_with_unreadable_deb_asset_until_it_is_read() {
         let logs = crate::tracing::testing::capture_logs();
         let storage = create_test_storage().await;
-        storage
-            .record_failure(
-                ReleaseKind::Apk,
-                &restart_rel(1),
-                Utc::now() - chrono::Duration::days(8),
-            )
-            .await
-            .unwrap();
+        let repos = vec!["owner/repo".to_string()];
 
-        apk_service(
+        let mut svc = restart_service(&storage, repos.clone());
+        svc.package_source = deb_gone_source(&[
+            (100, Fetch::Healthy),
+            (101, Fetch::Unreadable),
+            (200, Fetch::Healthy),
+        ]);
+        svc.deb_extractor = gone_deb_extractor();
+        assert!(
+            svc.synchronize().await.is_err(),
+            "unreadable asset must fail the sync"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "unable to download or read asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101_1.0.0_amd64.deb error=unable to extract metadata from pkg-101_1.0.0_amd64.deb"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("not a package"), "{text}");
+        assert!(!text.contains("unable to download pkg-101"), "{text}");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![2]
+        );
+        assert_eq!(row_count(&storage, "release_failures").await, 1);
+
+        let mut svc = restart_service(&storage, repos);
+        svc.package_source = deb_gone_source(&[(100, Fetch::Healthy), (101, Fetch::Healthy)]);
+        svc.deb_extractor = gone_deb_extractor();
+        svc.synchronize()
+            .await
+            .expect("a readable asset must not fail the sync");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![1, 2]
+        );
+        assert!(storage.find_package_by_asset_id(101).await.is_some());
+        assert_eq!(row_count(&storage, "release_failures").await, 0);
+    }
+
+    #[tokio::test]
+    async fn should_retry_release_with_unreadable_apk_asset_until_it_is_read() {
+        let logs = crate::tracing::testing::capture_logs();
+        let storage = create_test_storage().await;
+
+        let result = apk_service(
             &storage,
             apk_gone_source(&[
                 (100, Fetch::Healthy),
-                (101, Fetch::Fails),
+                (101, Fetch::Unreadable),
                 (200, Fetch::Healthy),
             ]),
             gone_apk_extractor(),
         )
         .synchronize()
-        .await
-        .expect("a given-up asset must not fail the sync");
+        .await;
+        assert!(result.is_err(), "unreadable asset must fail the sync");
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "unable to download or read asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101-1.0.0-r0.apk error=unable to extract metadata from pkg-101-1.0.0-r0.apk"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("not a package"), "{text}");
+        assert!(!text.contains("unable to download pkg-101"), "{text}");
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![2]
+        );
+        assert_eq!(row_count(&storage, "release_failures").await, 1);
 
-        assert_gave_up_on(&logs.text(), "pkg-101-1.0.0-r0.apk");
+        apk_service(
+            &storage,
+            apk_gone_source(&[(100, Fetch::Healthy), (101, Fetch::Healthy)]),
+            gone_apk_extractor(),
+        )
+        .synchronize()
+        .await
+        .expect("a readable asset must not fail the sync");
         assert_eq!(
             scanned_release_ids(&storage, ReleaseKind::Apk).await,
             vec![1, 2]
         );
-        for (id, stored) in [(100, true), (200, true), (101, false)] {
-            assert_eq!(
-                storage
-                    .find_apk_package_by_asset_id(id)
-                    .await
-                    .unwrap()
-                    .is_some(),
-                stored,
-                "asset {id}"
-            );
-        }
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(101)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(row_count(&storage, "release_failures").await, 0);
-
-        let mut idle = apk_gone_source(&[]);
-        idle.expect_fetch_apk().never();
-        apk_service(&storage, idle, MockApkMetadataExtractor::new())
-            .synchronize()
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -2301,7 +2427,7 @@ pub(crate) mod tests {
         let text = logs.text();
         assert!(
             text.contains(
-                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101-1.0.0-r0.apk"
+                "unable to download or read asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101-1.0.0-r0.apk error=unable to download pkg-101-1.0.0-r0.apk"
             ),
             "{text}"
         );
