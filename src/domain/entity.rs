@@ -321,7 +321,7 @@ impl ReleaseSnapshot {
     }
 }
 
-pub fn packages_content(packages: &[Package]) -> String {
+fn packages_content(packages: &[Package]) -> String {
     packages
         .iter()
         .map(|package| package.serialize().to_string())

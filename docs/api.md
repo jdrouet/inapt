@@ -76,7 +76,7 @@ Path parameter: `arch`, as above.
 Returns the `Packages` content gzip-compressed.
 
 - `200 OK`. No `Content-Type` is set explicitly, so axum uses `application/octet-stream` for the `Vec<u8>` body.
-- `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
 ### GET /dists/{suite}/main/binary-{arch}/by-hash/SHA256/{hash}
 
@@ -90,7 +90,7 @@ Returns the plain or the gzip-compressed Packages index, depending on which hash
 - `200 OK`, `Content-Type: text/plain; charset=utf-8` for the plain hash, `application/gzip` for the compressed hash.
 - `404 Not Found`, body `hash not found`: no architecture has this hash, or no release is stored.
 - `404 Not Found`, body `hash not found for this architecture`: the hash belongs to a different architecture than `arch`.
-- `500 Internal Server Error`, body `internal server error`: the hash lookup, the packages lookup or the compression failed. The error is written to the server log only.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
 ### GET /dists/{suite}/main/i18n/by-hash/SHA256/{hash}
 
@@ -100,7 +100,7 @@ The route returns the same response as `/dists/{suite}/main/i18n/Translation-en`
 
 - `200 OK`, `Content-Type: text/plain` for the plain hash, `application/gzip` for the compressed hash.
 - `404 Not Found`, body `hash not found`: the hash matches neither Translation hash, or no release is stored.
-- `500 Internal Server Error`, body `internal server error`: the hash lookup, the translation lookup or the compression failed. The error is written to the server log only.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
 ### GET /dists/{suite}/main/i18n/{filename}
 
@@ -116,7 +116,7 @@ Only English (`en`) has content: package descriptions for all architectures, one
 | `Translation-{lang}.xz` | `application/x-xz` | A fixed empty xz stream for every language, including `en`. |
 
 - `404 Not Found`, body `Invalid translation filename`: `filename` does not start with `Translation-`.
-- `500 Internal Server Error`, body `internal server error`: the lookup or the compression failed. The error is written to the server log only.
+- `500 Internal Server Error`, body `internal server error`: the lookup failed. The error is written to the server log only.
 
 The server does not check that `{lang}` is a real language code. Any value other than `en` is treated as an unsupported language.
 

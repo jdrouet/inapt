@@ -8,11 +8,11 @@ pub trait AptRepositoryWriter: Send + Sync + 'static {
 
 /// Represents a logical APT repository (suite/component/arch).
 pub trait AptRepositoryReader: Send + Sync + 'static {
-    /// List all available packages for a given architecture.
-    fn list_packages(
+    /// The published release with its prebuilt index files. A request fetches it once and
+    /// serves every byte from it, so one response never mixes two releases.
+    fn snapshot(
         &self,
-        arch: &str,
-    ) -> impl Future<Output = anyhow::Result<Vec<Package>>> + Send;
+    ) -> impl Future<Output = anyhow::Result<Option<std::sync::Arc<ReleaseSnapshot>>>> + Send;
 
     /// Get the Release metadata for the repository.
     fn release_metadata(
@@ -27,59 +27,12 @@ pub trait AptRepositoryReader: Send + Sync + 'static {
     /// Get the signature of the Release file.
     fn release_gpg_signature(&self) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
-    /// Get the Packages file content for a given architecture.
-    fn packages_file(&self, arch: &str) -> impl Future<Output = anyhow::Result<String>> + Send {
-        async {
-            Ok(super::entity::packages_content(
-                &self.list_packages(arch).await?,
-            ))
-        }
-    }
-
-    /// Get the Translation-en file content.
-    /// Returns the translation entries for all unique packages across all architectures.
-    fn translation_file(&self) -> impl Future<Output = anyhow::Result<String>> + Send;
-
     /// Get the package for a given package name and filename
     fn package(
         &self,
         name: &str,
         filename: &str,
     ) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
-
-    /// Find architecture metadata by hash (SHA256) for by-hash support. The match carries the
-    /// bytes served under the hash, built from the release that matched it.
-    fn find_architecture_by_hash(
-        &self,
-        hash: &str,
-    ) -> impl Future<Output = anyhow::Result<Option<ArchitectureHashMatch>>> + Send;
-
-    /// Find the Translation-en file by hash (SHA256), plain or compressed. The match carries
-    /// the bytes served under the hash, built from the release that matched it.
-    fn find_translation_by_hash(
-        &self,
-        hash: &str,
-    ) -> impl Future<Output = anyhow::Result<Option<TranslationHashMatch>>> + Send;
-}
-
-/// Represents a match found when looking up an architecture by hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArchitectureHashMatch {
-    /// The architecture name (e.g., "amd64", "arm64")
-    pub architecture: String,
-    /// Whether the hash matched the compressed (.gz) variant
-    pub compressed: bool,
-    /// The bytes served under the hash, built from the release that matched it
-    pub body: Vec<u8>,
-}
-
-/// Represents a match found when looking up the Translation-en file by hash.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TranslationHashMatch {
-    /// Whether the hash matched the compressed (.gz) variant
-    pub compressed: bool,
-    /// The bytes served under the hash, built from the release that matched it
-    pub body: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -91,11 +44,10 @@ mockall::mock! {
     }
 
     impl AptRepositoryReader for AptRepositoryService {
-        /// List all available packages for a given architecture.
-        fn list_packages(
+        /// The published release with its prebuilt index files.
+        fn snapshot(
             &self,
-            arch: &str,
-        ) -> impl Future<Output = anyhow::Result<Vec<Package>>> + Send;
+        ) -> impl Future<Output = anyhow::Result<Option<std::sync::Arc<ReleaseSnapshot>>>> + Send;
 
         /// Get the Release metadata for the repository.
         fn release_metadata(&self) -> impl Future<Output = anyhow::Result<Option<ReleaseMetadata>>> + Send;
@@ -106,32 +58,12 @@ mockall::mock! {
         /// Get the signature of the Release file.
         fn release_gpg_signature(&self) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
-        /// Get the Packages file content for a given architecture.
-        fn packages_file(&self, arch: &str) -> impl Future<Output = anyhow::Result<String>> + Send;
-
-        /// Get the Translation-en file content.
-        fn translation_file(&self) -> impl Future<Output = anyhow::Result<String>> + Send;
-
         /// Get the package for a given package name and filename
         fn package(
             &self,
             name: &str,
             filename: &str,
         ) -> impl Future<Output = anyhow::Result<Option<Package>>> + Send;
-
-        /// Find architecture metadata by hash (SHA256) for by-hash support. The match carries the
-        /// bytes served under the hash, built from the release that matched it.
-        fn find_architecture_by_hash(
-            &self,
-            hash: &str,
-        ) -> impl Future<Output = anyhow::Result<Option<ArchitectureHashMatch>>> + Send;
-
-        /// Find the Translation-en file by hash (SHA256), plain or compressed. The match carries
-        /// the bytes served under the hash, built from the release that matched it.
-        fn find_translation_by_hash(
-            &self,
-            hash: &str,
-        ) -> impl Future<Output = anyhow::Result<Option<TranslationHashMatch>>> + Send;
     }
 }
 

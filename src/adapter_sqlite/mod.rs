@@ -835,10 +835,8 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::io::Write;
     use std::marker::PhantomData;
 
-    use flate2::write::GzEncoder;
     use sha2::Digest;
 
     use super::*;
@@ -1579,21 +1577,17 @@ mod tests {
             .iter()
             .find(|a| a.name == "amd64")
             .unwrap();
-        let plain = svc.packages_file("amd64").await.unwrap();
-        let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(plain.as_bytes()).unwrap();
-        let gz = encoder.finish().unwrap();
+        let snapshot = svc.snapshot().await.unwrap().unwrap();
+        let file = snapshot.packages("amd64").unwrap();
+        let (plain, gz) = (&file.plain, &file.compressed);
+        assert_eq!(hex::encode(sha2::Sha256::digest(plain)), arch.plain_sha256);
         assert_eq!(
-            hex::encode(sha2::Sha256::digest(plain.as_bytes())),
-            arch.plain_sha256
-        );
-        assert_eq!(
-            hex::encode(sha2::Sha256::digest(&gz)),
+            hex::encode(sha2::Sha256::digest(gz)),
             arch.compressed_sha256
         );
         assert_eq!(plain.len() as u64, arch.plain_size);
         assert_eq!(gz.len() as u64, arch.compressed_size);
-        plain
+        String::from_utf8(plain.clone()).unwrap()
     }
 
     #[tokio::test]
@@ -2223,7 +2217,17 @@ mod tests {
             scanned_release_ids(&storage, ReleaseKind::Deb).await,
             vec![1, 2]
         );
-        let plain = svc.packages_file("amd64").await.unwrap();
+        let plain = String::from_utf8(
+            svc.snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .packages("amd64")
+                .unwrap()
+                .plain
+                .clone(),
+        )
+        .unwrap();
         assert!(plain.contains("Package: pkg-101\n"));
         assert!(plain.contains("Package: pkg-200\n"));
         assert!(!plain.contains("pkg-100"));

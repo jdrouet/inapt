@@ -346,7 +346,8 @@ pub struct AptRepositoryService<C, PS, RS, DE, PGP, RT, PKS> {
     pub pgp_cipher: PGP,
     pub release_tracker: RT,
     pub package_store: PKS,
-    /// The release served to readers. Set only after the release is saved.
+    /// The release served to readers. Set only after the release is saved. Rebuilds have a
+    /// single writer: startup finishes before the worker starts, and the worker syncs serially.
     pub snapshot: Arc<tokio::sync::RwLock<Option<Arc<entity::ReleaseSnapshot>>>>,
 }
 
@@ -367,18 +368,8 @@ where
     RT: Send + Sync + 'static,
     PKS: Send + Sync + 'static,
 {
-    async fn list_packages(&self, arch: &str) -> anyhow::Result<Vec<entity::Package>> {
-        let Some(snapshot) = self.published().await else {
-            return Ok(Vec::new());
-        };
-        Ok(snapshot
-            .metadata
-            .architectures
-            .iter()
-            .filter(|item| item.name == arch)
-            .flat_map(|item| item.packages.iter())
-            .cloned()
-            .collect())
+    async fn snapshot(&self) -> anyhow::Result<Option<Arc<entity::ReleaseSnapshot>>> {
+        Ok(self.published().await)
     }
 
     async fn release_metadata(&self) -> anyhow::Result<Option<entity::ReleaseMetadata>> {
@@ -386,17 +377,6 @@ where
             .published()
             .await
             .map(|snapshot| snapshot.metadata.clone()))
-    }
-
-    async fn packages_file(&self, arch: &str) -> anyhow::Result<String> {
-        let Some(snapshot) = self.published().await else {
-            return Ok(String::new());
-        };
-        let plain = snapshot
-            .packages(arch)
-            .map(|file| file.plain.clone())
-            .unwrap_or_default();
-        Ok(String::from_utf8(plain)?)
     }
 
     /// Get the InRelease document: the Release metadata as an OpenPGP cleartext-signed message.
@@ -431,46 +411,6 @@ where
             .flat_map(|item| item.packages.iter())
             .find(|item| item.metadata.control.package == name && item.asset.filename == filename)
             .cloned())
-    }
-
-    async fn find_architecture_by_hash(
-        &self,
-        hash: &str,
-    ) -> anyhow::Result<Option<prelude::ArchitectureHashMatch>> {
-        let Some(snapshot) = self.published().await else {
-            return Ok(None);
-        };
-        Ok(snapshot
-            .packages_by_hash(hash)
-            .map(
-                |(architecture, compressed, body)| prelude::ArchitectureHashMatch {
-                    architecture: architecture.to_owned(),
-                    compressed,
-                    body: body.to_vec(),
-                },
-            ))
-    }
-
-    async fn find_translation_by_hash(
-        &self,
-        hash: &str,
-    ) -> anyhow::Result<Option<prelude::TranslationHashMatch>> {
-        let Some(snapshot) = self.published().await else {
-            return Ok(None);
-        };
-        Ok(snapshot
-            .translation_by_hash(hash)
-            .map(|(compressed, body)| prelude::TranslationHashMatch {
-                compressed,
-                body: body.to_vec(),
-            }))
-    }
-
-    async fn translation_file(&self) -> anyhow::Result<String> {
-        let Some(snapshot) = self.published().await else {
-            return Ok(String::new());
-        };
-        Ok(String::from_utf8(snapshot.translation.plain.clone())?)
     }
 }
 
@@ -1430,121 +1370,6 @@ SHA256:
     // AptRepositoryReader tests
 
     #[tokio::test]
-    async fn should_do_list_packages_successfully() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-        let package = crate::domain::entity::Package {
-            metadata: PackageMetadata {
-                control: PackageControl {
-                    package: "pkg".to_string(),
-                    version: "1.0.0".to_string(),
-                    section: Some("main".to_string()),
-                    priority: "optional".to_string(),
-                    architecture: "amd64".to_string(),
-                    maintainer: "Tester <test@example.com>".to_string(),
-                    description: vec!["A test package".to_string()],
-                    others: HashMap::new(),
-                },
-                file: FileMetadata {
-                    size: 1234,
-                    sha256: "deadbeef".to_string(),
-                },
-            },
-            asset: DebAsset {
-                repo_owner: "owner".to_string(),
-                repo_name: "testrepo".to_string(),
-                release_id: 1,
-                asset_id: 1,
-                filename: "pkg_1.0.0_amd64.deb".to_string(),
-                url: "http://example.com/pkg_1.0.0_amd64.deb".to_string(),
-                size: 1234,
-                sha256: Some("deadbeef".to_string()),
-            },
-        };
-        let arch_meta = crate::domain::entity::ArchitectureMetadata {
-            name: "amd64".to_string(),
-            plain_md5: "md5".to_string(),
-            plain_sha256: "sha256".to_string(),
-            plain_size: 1,
-            compressed_md5: "md5".to_string(),
-            compressed_sha256: "sha256".to_string(),
-            compressed_size: 1,
-            packages: vec![package.clone()],
-        };
-        let release_meta = crate::domain::entity::ReleaseMetadata {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            date: chrono::Utc::now(),
-            architectures: vec![arch_meta],
-            components: vec!["main".to_string()],
-            description: "Test repo".into(),
-            translation: Default::default(),
-        };
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: published(release_meta),
-        };
-        let result =
-            crate::domain::prelude::AptRepositoryReader::list_packages(&service, "amd64").await;
-        assert!(result.is_ok());
-        let pkgs = result.unwrap();
-        assert_eq!(pkgs.len(), 1);
-        assert_eq!(pkgs[0].metadata.control.package, "pkg");
-    }
-
-    #[tokio::test]
-    async fn should_do_list_packages_empty() {
-        let config = Arc::new(Config {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            description: "Test repo".into(),
-            repositories: vec!["testrepo".to_string()],
-        });
-
-        let mock_release_store = MockReleaseStore::new();
-
-        let service = AptRepositoryService {
-            config,
-            clock: PhantomData::<UniqueClock>,
-            package_source: MockPackageSource::new(),
-            release_storage: mock_release_store,
-            deb_extractor: MockDebMetadataExtractor::new(),
-            pgp_cipher: MockPGPCipher::new(),
-            release_tracker: MockReleaseTracker::new(),
-            package_store: MockPackageStore::new(),
-            snapshot: Default::default(),
-        };
-        let result =
-            crate::domain::prelude::AptRepositoryReader::list_packages(&service, "amd64").await;
-        assert!(result.is_ok());
-        let pkgs = result.unwrap();
-        assert_eq!(pkgs.len(), 0);
-    }
-
-    #[tokio::test]
     async fn should_do_release_metadata_successfully() {
         let config = Arc::new(Config {
             origin: "TestOrigin".into(),
@@ -2245,11 +2070,11 @@ SHA256:
             .expect_sign_cleartext()
             .returning(|_| Ok("SIGNED".into()));
         service.snapshot = published(metadata);
-        let snapshot = service.published().await.unwrap();
-        let arch = &snapshot.metadata.architectures[0];
+        let snapshot = service.snapshot().await.unwrap().unwrap();
+        let again = service.snapshot().await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &again));
 
         for _ in 0..2 {
-            assert_eq!(service.list_packages("amd64").await.unwrap().len(), 1);
             assert_eq!(
                 service.release_metadata().await.unwrap().unwrap().origin,
                 "TestOrigin"
@@ -2262,14 +2087,6 @@ SHA256:
                 service.release_gpg_signature().await.unwrap().as_deref(),
                 Some("SIG")
             );
-            assert_eq!(
-                service.packages_file("amd64").await.unwrap().into_bytes(),
-                snapshot.packages("amd64").unwrap().plain
-            );
-            assert_eq!(
-                service.translation_file().await.unwrap().into_bytes(),
-                snapshot.translation.plain
-            );
             assert!(
                 service
                     .package("pkg", "pkg_1.0_amd64.deb")
@@ -2277,20 +2094,6 @@ SHA256:
                     .unwrap()
                     .is_some()
             );
-            let found = service
-                .find_architecture_by_hash(&arch.compressed_sha256)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(found.compressed);
-            assert_eq!(found.body, snapshot.packages("amd64").unwrap().compressed);
-            let found = service
-                .find_translation_by_hash(&snapshot.metadata.translation.plain_sha256)
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(!found.compressed);
-            assert_eq!(found.body, snapshot.translation.plain);
         }
     }
 

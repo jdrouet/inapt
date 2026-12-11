@@ -1,24 +1,27 @@
-use std::io::Write;
-
 use axum::extract::{Path, State};
-use flate2::write::GzEncoder;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 
 use crate::adapter_http_server::{HealthCheck, ServerState};
 
 pub async fn handler<AR, APK, HC>(
     State(state): State<ServerState<AR, APK, HC>>,
     Path(arch): Path<String>,
-) -> Result<String, super::ApiError>
+) -> Result<Response, super::ApiError>
 where
     AR: crate::domain::prelude::AptRepositoryReader + Clone,
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    state
+    let snapshot = state
         .apt_repository
-        .packages_file(arch.as_str())
+        .snapshot()
         .await
-        .map_err(|err| super::ApiError::internal("unable to fetch packages", err))
+        .map_err(|err| super::ApiError::internal("unable to fetch packages", err))?;
+    let plain = snapshot
+        .and_then(|snapshot| snapshot.packages(&arch).map(|file| file.plain.clone()))
+        .unwrap_or_default();
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], plain).into_response())
 }
 
 // Example of output
@@ -58,14 +61,14 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    let data = handler(State(state), Path(arch)).await?;
-    let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder
-        .write_all(data.as_bytes())
-        .map_err(|err| super::ApiError::internal("unable to compress response", err))?;
-    encoder
-        .finish()
-        .map_err(|err| super::ApiError::internal("unable to compress response", err))
+    let snapshot = state
+        .apt_repository
+        .snapshot()
+        .await
+        .map_err(|err| super::ApiError::internal("unable to fetch packages", err))?;
+    Ok(snapshot
+        .and_then(|snapshot| snapshot.packages(&arch).map(|file| file.compressed.clone()))
+        .unwrap_or_else(|| super::EMPTY_GZIP.to_vec()))
 }
 
 #[cfg(test)]
@@ -86,90 +89,108 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn should_list_packages_when_requested() {
+    fn state_with(
+        apt_repository: MockAptRepositoryService,
+    ) -> State<ServerState<MockAptRepositoryService, MockApkRepositoryService, MockHealthCheck>>
+    {
+        State(ServerState {
+            apt_repository,
+            apk_repository: MockApkRepositoryService::new(),
+            health_checker: MockHealthCheck,
+        })
+    }
+
+    fn serving(
+        snapshot: Option<std::sync::Arc<crate::domain::entity::ReleaseSnapshot>>,
+    ) -> MockAptRepositoryService {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_packages_file()
+            .expect_snapshot()
             .once()
-            .return_once(|arch| {
-                assert_eq!(arch, "amd64");
-                Box::pin(async { Ok(String::from("Package: test\nVersion: 1.0.0")) })
-            });
-        let res = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(String::from("amd64")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(res, "Package: test\nVersion: 1.0.0");
+            .return_once(|| Box::pin(async { Ok(snapshot) }));
+        apt_repository
+    }
+
+    #[tokio::test]
+    async fn should_list_packages_when_requested() {
+        let snapshot = super::super::test_snapshot("A test package");
+        let expected = snapshot.packages("amd64").unwrap().plain.clone();
+        let response = super::handler(state_with(serving(Some(snapshot))), Path("amd64".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), expected);
+    }
+
+    #[tokio::test]
+    async fn should_return_empty_packages_when_nothing_is_published_or_arch_is_unknown() {
+        let response = super::handler(state_with(serving(None)), Path("amd64".into()))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        let snapshot = super::super::test_snapshot("A test package");
+        let response = super::handler(state_with(serving(Some(snapshot))), Path("arm64".into()))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
     }
 
     #[tokio::test]
     async fn should_return_error_when_packages_fetch_fails() {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_packages_file()
+            .expect_snapshot()
             .once()
-            .return_once(|_| Box::pin(async { Err(anyhow::anyhow!("fetch error")) }));
-        let res = super::handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(String::from("amd64")),
-        )
-        .await;
+            .return_once(|| Box::pin(async { Err(anyhow::anyhow!("fetch error")) }));
+        let res = super::handler(state_with(apt_repository), Path("amd64".into())).await;
         assert!(res.is_err());
     }
 
     #[tokio::test]
     async fn should_return_compressed_packages_when_gz_requested() {
-        let mut apt_repository = MockAptRepositoryService::new();
-        apt_repository
-            .expect_packages_file()
-            .once()
-            .return_once(|arch| {
-                assert_eq!(arch, "amd64");
-                Box::pin(async { Ok(String::from("Package: test\nVersion: 1.0.0")) })
-            });
-        let res = super::gz_handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(String::from("amd64")),
-        )
-        .await
-        .unwrap();
-        // Check that result is gzip compressed (starts with gzip magic bytes)
-        assert!(res.len() > 2);
-        assert_eq!(res[0], 0x1f);
-        assert_eq!(res[1], 0x8b);
+        let snapshot = super::super::test_snapshot("A test package");
+        let expected = snapshot.packages("amd64").unwrap().compressed.clone();
+        let res = super::gz_handler(state_with(serving(Some(snapshot))), Path("amd64".into()))
+            .await
+            .unwrap();
+        assert_eq!(res, expected);
+    }
+
+    #[tokio::test]
+    async fn should_return_empty_gzip_when_nothing_is_published_or_arch_is_unknown() {
+        let res = super::gz_handler(state_with(serving(None)), Path("amd64".into()))
+            .await
+            .unwrap();
+        assert_eq!(res, super::super::EMPTY_GZIP);
+
+        let snapshot = super::super::test_snapshot("A test package");
+        let res = super::gz_handler(state_with(serving(Some(snapshot))), Path("arm64".into()))
+            .await
+            .unwrap();
+        assert_eq!(res, super::super::EMPTY_GZIP);
     }
 
     #[tokio::test]
     async fn should_return_error_when_gz_packages_fetch_fails() {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_packages_file()
+            .expect_snapshot()
             .once()
-            .return_once(|_| Box::pin(async { Err(anyhow::anyhow!("fetch error")) }));
-        let res = super::gz_handler(
-            State(ServerState {
-                apt_repository,
-                apk_repository: MockApkRepositoryService::new(),
-                health_checker: MockHealthCheck,
-            }),
-            Path(String::from("amd64")),
-        )
-        .await;
+            .return_once(|| Box::pin(async { Err(anyhow::anyhow!("fetch error")) }));
+        let res = super::gz_handler(state_with(apt_repository), Path("amd64".into())).await;
         assert!(res.is_err());
     }
 }
