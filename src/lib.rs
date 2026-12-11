@@ -399,9 +399,7 @@ path = "/tmp/inapt.db"
     async fn should_serve_stored_packages_when_built_over_a_stale_stored_release() {
         use sha2::Digest;
 
-        use crate::domain::entity::{
-            DebAsset, FileMetadata, Package, PackageControl, PackageMetadata, ReleaseMetadata,
-        };
+        use crate::domain::entity::ReleaseMetadata;
         use crate::domain::prelude::{PackageStore, ReleaseIdentifier, ReleaseStore};
 
         let dir = tempfile::tempdir().unwrap();
@@ -423,34 +421,7 @@ path = "/tmp/inapt.db"
             })
             .await
             .unwrap();
-        let package = Package {
-            metadata: PackageMetadata {
-                control: PackageControl {
-                    package: "alpha".to_string(),
-                    version: "1.0.0".to_string(),
-                    section: Some("utils".to_string()),
-                    priority: "optional".to_string(),
-                    architecture: "amd64".to_string(),
-                    maintainer: "Test <test@example.com>".to_string(),
-                    description: vec!["A test package".to_string()],
-                    others: Default::default(),
-                },
-                file: FileMetadata {
-                    size: 1024,
-                    sha256: "a".to_string(),
-                },
-            },
-            asset: DebAsset {
-                repo_owner: "owner".to_string(),
-                repo_name: "repo".to_string(),
-                release_id: 1,
-                asset_id: 1,
-                filename: "alpha_1.0.0_amd64.deb".to_string(),
-                url: "https://example.com/alpha.deb".to_string(),
-                size: 1024,
-                sha256: None,
-            },
-        };
+        let package = crate::adapter_sqlite::tests::create_test_package(1, 1);
         let scanned = ReleaseIdentifier {
             repo_owner: "owner".into(),
             repo_name: "repo".into(),
@@ -496,7 +467,7 @@ path = "{dir_path}/inapt.db"
         assert_eq!(packages.status().as_u16(), 200, "served Packages");
         let packages = packages.bytes().await.unwrap();
         assert!(
-            String::from_utf8_lossy(&packages).contains("Package: alpha\n"),
+            String::from_utf8_lossy(&packages).contains("Package: test-package\n"),
             "{packages:?}"
         );
         let line = format!(

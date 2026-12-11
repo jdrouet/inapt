@@ -833,7 +833,7 @@ impl crate::domain::prelude::ReleaseStore for SqliteStorage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::marker::PhantomData;
 
@@ -853,7 +853,7 @@ mod tests {
         SqliteStorage::new(&db_path).await.unwrap()
     }
 
-    fn create_test_package(asset_id: u64, release_id: u64) -> Package {
+    pub(crate) fn create_test_package(asset_id: u64, release_id: u64) -> Package {
         Package {
             metadata: PackageMetadata {
                 control: PackageControl {
