@@ -413,8 +413,8 @@ where
     RT: prelude::ReleaseTracker,
     PKS: prelude::PackageStore,
 {
-    /// `Err` means only that the download failed, since the store lookup cannot fail, so the
-    /// caller leaves just that release unscanned.
+    /// `Err` means only that the download failed, since the store lookup returns no error, so
+    /// the caller leaves just that release unscanned.
     #[tracing::instrument(
         skip(self),
         fields(
