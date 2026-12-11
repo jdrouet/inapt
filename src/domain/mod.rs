@@ -63,7 +63,7 @@ async fn give_up_on_failure<C: prelude::Clock>(
         release_id = release.release_id,
         asset = %asset,
         failing_for_secs = failing_for.as_secs(),
-        error = %format!("{err:#}"),
+        error = %format_args!("{err:#}"),
         "giving up on asset, publishing release without it"
     );
     Ok(true)

@@ -24,3 +24,4 @@ private_key_path = "resources/rsa-private-key.pem"
 
 [worker]
 interval = 3600 # 1h
+give_up_after = 604800 # 7d, then publish a release without its failing asset

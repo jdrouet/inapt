@@ -62,6 +62,7 @@ impl Config {
         let storage = self.sqlite.build().await?;
         let github = self.github.build()?;
         let config = Arc::from(self.config);
+        let give_up_after = Duration::from_secs(self.worker.give_up_after);
         let apt_repository_service = AptRepositoryService {
             package_source: github.clone(),
             release_storage: storage.clone(),
@@ -71,7 +72,7 @@ impl Config {
             pgp_cipher: self.pgp_cipher.build()?,
             release_tracker: storage.clone(),
             package_store: storage.clone(),
-            give_up_after: Duration::from_secs(60 * 60 * 24 * 7),
+            give_up_after,
             snapshot: Default::default(),
         };
         let apk_repository_service = domain::ApkRepositoryService {
@@ -82,7 +83,7 @@ impl Config {
             rsa_signer: self.rsa_signer.build()?,
             release_tracker: storage.clone(),
             apk_package_store: storage.clone(),
-            give_up_after: Duration::from_secs(60 * 60 * 24 * 7),
+            give_up_after,
         };
         apt_repository_service
             .rebuild_stored_release()
@@ -361,6 +362,35 @@ path = "/tmp/inapt.db"
         );
         assert_eq!(config.http_server.port, 3000);
         assert_eq!(config.worker.interval, 43200);
+        assert_eq!(config.worker.give_up_after, 604_800);
+    }
+
+    #[test]
+    fn should_use_configured_give_up_after_when_loading() {
+        let file = temp_config(VALID.replace("interval = 60", "give_up_after = 60"));
+        let (config, _) = Config::load(file.path()).unwrap();
+        assert_eq!(config.worker.give_up_after, 60);
+    }
+
+    #[test]
+    fn should_reject_a_zero_give_up_after_when_loading() {
+        let file = temp_config(VALID.replace("interval = 60", "give_up_after = 0"));
+        let err = Config::load(file.path())
+            .err()
+            .expect("zero give_up_after was accepted");
+        assert!(
+            format!("{err:#}").contains("worker.give_up_after must be greater than 0"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn should_reject_a_non_integer_give_up_after_when_loading() {
+        let file = temp_config(VALID.replace("interval = 60", "give_up_after = \"7d\""));
+        let err = Config::load(file.path())
+            .err()
+            .expect("a non-integer give_up_after was accepted");
+        assert!(format!("{err:#}").contains("invalid type"), "{err:#}");
     }
 
     #[test]

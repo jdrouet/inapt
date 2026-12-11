@@ -660,14 +660,13 @@ pub(crate) mod tests {
     use sha2::Digest;
 
     use super::*;
-
-    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
-
     use crate::domain::prelude::{
         ApkPackageStore, ApkRepositoryWriter, AptRepositoryReader, AptRepositoryWriter,
         MockApkMetadataExtractor, MockDebMetadataExtractor, MockPGPCipher, MockPackageSource,
         MockRsaSigner, PackageStore, ReleaseIdentifier, ReleaseKind, ReleaseStore, ReleaseTracker,
     };
+
+    const GIVE_UP_AFTER: std::time::Duration = std::time::Duration::from_secs(60 * 60 * 24 * 7);
 
     async fn create_test_storage() -> SqliteStorage {
         let temp_dir = temp_file::empty();
