@@ -586,6 +586,51 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn should_sign_once_at_startup_and_never_per_request() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let temp = temp_file::empty();
+        let db_path = temp.path().with_extension("db");
+        let storage = SqliteStorage::new(&db_path).await.unwrap();
+        storage
+            .insert_scanned_packages(
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".into(),
+                    repo_name: "repo".into(),
+                    release_id: 1,
+                }],
+                &[package(1, "alpha", "amd64", &["Alpha tool"])],
+            )
+            .await
+            .unwrap();
+        service(&storage).synchronize().await.unwrap();
+
+        let restarted = restarted(&storage).await;
+        let signs = restarted.pgp_cipher.0.clone();
+        assert_eq!(
+            signs.load(SeqCst),
+            2,
+            "startup rebuild signs InRelease and Release.gpg once each"
+        );
+
+        let addr = serve(restarted).await;
+        let mut served = Vec::new();
+        for _ in 0..3 {
+            for path in ["Release", "InRelease", "Release.gpg"] {
+                let response = reqwest::get(format!("http://{addr}/dists/stable/{path}"))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 200, "{path}");
+                served.push(response.text().await.unwrap());
+            }
+        }
+        assert_eq!(signs.load(SeqCst), 2, "requests must not sign");
+        let [release, in_release, release_gpg] = [&served[0], &served[1], &served[2]];
+        assert_eq!(in_release, &format!("cleartext:{release}"));
+        assert_eq!(release_gpg, &format!("detached:{release}"));
+    }
+
+    #[tokio::test]
     async fn should_serve_consistent_empty_release_on_fresh_install_when_every_repository_fails() {
         let temp = temp_file::empty();
         let db_path = temp.path().with_extension("db");

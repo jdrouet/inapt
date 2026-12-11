@@ -266,22 +266,10 @@ impl IndexFile {
 pub struct ReleaseSnapshot {
     pub metadata: ReleaseMetadata,
     /// The rendered Release text, with the checksums of the index files below.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "served by the handlers in the next change")
-    )]
     pub release: String,
     /// `release` as an OpenPGP cleartext-signed message.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "served by the handlers in the next change")
-    )]
     pub in_release: String,
     /// Detached signature over `release`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "served by the handlers in the next change")
-    )]
     pub release_gpg: String,
     packages: HashMap<String, IndexFile>,
     pub translation: IndexFile,

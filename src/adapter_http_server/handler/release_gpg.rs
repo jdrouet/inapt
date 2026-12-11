@@ -11,11 +11,13 @@ where
     APK: crate::domain::prelude::ApkRepositoryReader + Clone,
     HC: HealthCheck + Clone,
 {
-    match state.apt_repository.release_gpg_signature().await {
-        Ok(Some(value)) => Ok(value),
-        Ok(None) => Err(ApiError::not_found("release not found")),
-        Err(err) => Err(ApiError::internal("unable to fetch release signature", err)),
-    }
+    let snapshot = state
+        .apt_repository
+        .snapshot()
+        .await
+        .map_err(|err| ApiError::internal("unable to fetch release signature", err))?
+        .ok_or_else(|| ApiError::not_found("release not found"))?;
+    Ok(snapshot.release_gpg.clone())
 }
 
 // The /dists/{suite}/Release.gpg endpoint serves a detached GPG signature for the Release file.
@@ -63,7 +65,7 @@ mod tests {
     async fn should_return_error_if_empty() {
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_release_gpg_signature()
+            .expect_snapshot()
             .once()
             .return_once(|| Box::pin(async move { Ok(None) }));
         let state = crate::adapter_http_server::ServerState {
@@ -79,26 +81,20 @@ mod tests {
 
     #[tokio::test]
     async fn should_return_payload() {
+        let snapshot = super::super::test_snapshot("d");
+        let expected = snapshot.release_gpg.clone();
         let mut apt_repository = MockAptRepositoryService::new();
         apt_repository
-            .expect_release_gpg_signature()
+            .expect_snapshot()
             .once()
-            .return_once(|| {
-                Box::pin(async move {
-                    Ok(Some(String::from(
-                        "-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n",
-                    )))
-                })
-            });
+            .return_once(move || Box::pin(async move { Ok(Some(snapshot)) }));
         let state = crate::adapter_http_server::ServerState {
             apt_repository,
             apk_repository: MockApkRepositoryService::new(),
             health_checker: MockHealthCheck,
         };
         let value = super::handler(axum::extract::State(state)).await.unwrap();
-        assert_eq!(
-            value,
-            "-----BEGIN PGP SIGNATURE-----\n\n-----END PGP SIGNATURE-----\n"
-        );
+        assert_eq!(value, expected);
+        assert!(value.starts_with("detached:"));
     }
 }

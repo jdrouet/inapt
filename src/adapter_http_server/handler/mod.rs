@@ -257,10 +257,8 @@ mod tests {
     fn mock_apt() -> MockAptRepositoryService {
         let mut apt = MockAptRepositoryService::new();
         apt.expect_clone().returning(mock_apt);
-        apt.expect_signed_release_metadata()
-            .returning(|| Box::pin(async { Ok(Some("inrelease".to_string())) }));
-        apt.expect_release_metadata()
-            .returning(|| Box::pin(async { Ok(None) }));
+        apt.expect_snapshot()
+            .returning(|| Box::pin(async { Ok(Some(super::test_snapshot("d"))) }));
         apt
     }
 
@@ -282,10 +280,11 @@ mod tests {
                 "bookworm",
                 "trixie",
                 &[
-                    ("/dists/bookworm/InRelease", 200, "inrelease"),
-                    ("/dists/trixie/InRelease", 200, "inrelease"),
-                    ("/dists/bookworm/Release", 404, "release not found"),
-                    ("/dists/trixie/Release", 404, "release not found"),
+                    ("/dists/bookworm/InRelease", 200, "cleartext:"),
+                    ("/dists/trixie/InRelease", 200, "cleartext:"),
+                    ("/dists/bookworm/Release", 200, "Origin:"),
+                    ("/dists/trixie/Release", 200, "Origin:"),
+                    ("/dists/bookworm/Release.gpg", 200, "detached:"),
                     ("/dists/stable/InRelease", 404, ""),
                     ("/dists/other/Release", 404, ""),
                     ("/dists/other/main/binary-amd64/Packages", 404, ""),
@@ -295,14 +294,14 @@ mod tests {
                 "stable",
                 "cucumber",
                 &[
-                    ("/dists/stable/InRelease", 200, "inrelease"),
-                    ("/dists/cucumber/InRelease", 200, "inrelease"),
+                    ("/dists/stable/InRelease", 200, "cleartext:"),
+                    ("/dists/cucumber/InRelease", 200, "cleartext:"),
                 ],
             ),
             (
                 "stable",
                 "stable",
-                &[("/dists/stable/InRelease", 200, "inrelease")],
+                &[("/dists/stable/InRelease", 200, "cleartext:")],
             ),
         ];
         for (suite, codename, requests) in cases {
@@ -314,11 +313,13 @@ mod tests {
                     *status,
                     "{suite}/{codename} {path}"
                 );
-                assert_eq!(
-                    response.text().await.unwrap(),
-                    *body,
-                    "{suite}/{codename} {path}"
-                );
+                let text = response.text().await.unwrap();
+                // Routed rows start with the served document; unrouted rows are empty.
+                if *status == 200 {
+                    assert!(text.starts_with(body), "{suite}/{codename} {path}: {text}");
+                } else {
+                    assert_eq!(text, *body, "{suite}/{codename} {path}");
+                }
             }
         }
     }
@@ -330,12 +331,6 @@ mod tests {
     fn failing_apt() -> MockAptRepositoryService {
         let mut apt = MockAptRepositoryService::new();
         apt.expect_clone().returning(failing_apt);
-        apt.expect_release_metadata()
-            .returning(|| Box::pin(async { Err(storage_error()) }));
-        apt.expect_signed_release_metadata()
-            .returning(|| Box::pin(async { Err(storage_error()) }));
-        apt.expect_release_gpg_signature()
-            .returning(|| Box::pin(async { Err(storage_error()) }));
         apt.expect_snapshot()
             .returning(|| Box::pin(async { Err(storage_error()) }));
         apt.expect_package()
@@ -356,11 +351,7 @@ mod tests {
     fn empty_apt() -> MockAptRepositoryService {
         let mut apt = MockAptRepositoryService::new();
         apt.expect_clone().returning(empty_apt);
-        apt.expect_release_metadata()
-            .returning(|| Box::pin(async { Ok(None) }));
-        apt.expect_signed_release_metadata()
-            .returning(|| Box::pin(async { Ok(None) }));
-        apt.expect_release_gpg_signature()
+        apt.expect_snapshot()
             .returning(|| Box::pin(async { Ok(None) }));
         apt
     }
@@ -486,6 +477,43 @@ mod tests {
             apk_repository: MockApkRepositoryService::new(),
             health_checker: MockHealthCheck,
         })
+    }
+
+    #[tokio::test]
+    async fn should_serve_release_and_signatures_from_one_snapshot_when_release_switches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let a = super::test_snapshot("Package A");
+        let b = super::test_snapshot("Package B");
+        assert_ne!(a.release, b.release);
+
+        for request in 0..3 {
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let state = switching_state(a.clone(), b.clone(), calls.clone());
+            let (label, body, from_a, from_b) = match request {
+                0 => (
+                    "Release",
+                    super::release::handler(state).await.unwrap(),
+                    &a.release,
+                    &b.release,
+                ),
+                1 => (
+                    "InRelease",
+                    super::inrelease::handler(state).await.unwrap(),
+                    &a.in_release,
+                    &b.in_release,
+                ),
+                _ => (
+                    "Release.gpg",
+                    super::release_gpg::handler(state).await.unwrap(),
+                    &a.release_gpg,
+                    &b.release_gpg,
+                ),
+            };
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{label}: snapshot fetches");
+            assert_eq!(&body, from_a, "{label}");
+            assert_ne!(&body, from_b, "{label}");
+        }
     }
 
     #[tokio::test]
