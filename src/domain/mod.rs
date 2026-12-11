@@ -438,7 +438,7 @@ where
     /// Rebuilds a stored Release from stored packages and the current config, so served
     /// hashes and names match. A fresh database keeps no Release until the first sync.
     pub async fn rebuild_stored_release(&self) -> anyhow::Result<()> {
-        if self.release_storage.find_latest_release().await.is_none() {
+        if !self.release_storage.has_release().await? {
             return Ok(());
         }
         self.rebuild_release().await
@@ -560,9 +560,20 @@ where
         }
 
         // When every repo fails the published release is still current, unless none is stored:
-        // that is a fresh install, so publish the empty one.
+        // that is a fresh install, so publish the empty one. A failed lookup keeps it too.
         let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
-        if !all_failed || self.release_storage.find_latest_release().await.is_none() {
+        let rebuild = if all_failed {
+            match self.release_storage.has_release().await {
+                Ok(has) => !has,
+                Err(err) => {
+                    errors.push(format!("release lookup: {err:#}"));
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if rebuild {
             // A rebuild failure is reported alongside the per-repo errors.
             if let Err(err) = self.rebuild_release().await {
                 errors.push(format!("release rebuild: {err:#}"));
@@ -1201,9 +1212,9 @@ SHA256:
     async fn should_publish_empty_release_when_every_repository_fails_on_fresh_install() {
         let mut mock_release_store = MockReleaseStore::new();
         mock_release_store
-            .expect_find_latest_release()
+            .expect_has_release()
             .times(1)
-            .returning(|| Box::pin(async { None }));
+            .returning(|| Box::pin(async { Ok(false) }));
         mock_release_store
             .expect_insert_release()
             .withf(|release| {
@@ -1222,29 +1233,45 @@ SHA256:
     #[tokio::test]
     async fn should_keep_previous_release_when_every_repository_fails() {
         let mut mock_release_store = MockReleaseStore::new();
-        let existing = crate::domain::entity::ReleaseMetadata {
-            origin: "TestOrigin".into(),
-            label: "TestLabel".into(),
-            suite: "test".into(),
-            version: "0.1.0".into(),
-            codename: "testcode".into(),
-            date: chrono::Utc::now(),
-            architectures: vec![],
-            components: vec!["main".to_string()],
-            description: "Test repo".into(),
-            translation: Default::default(),
-        };
         mock_release_store
-            .expect_find_latest_release()
-            .returning(move || {
-                let existing = existing.clone();
-                Box::pin(async move { Some(existing) })
-            });
+            .expect_has_release()
+            .times(1)
+            .returning(|| Box::pin(async { Ok(true) }));
         mock_release_store.expect_insert_release().times(0);
 
         let service = single_failing_repository_service(mock_release_store);
         let result = AptRepositoryWriter::synchronize(&service).await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn should_report_lookup_error_and_keep_release_when_every_repository_fails() {
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_has_release()
+            .returning(|| Box::pin(async { Err(anyhow::anyhow!("db gone")) }));
+        mock_release_store.expect_insert_release().times(0);
+
+        let service = single_failing_repository_service(mock_release_store);
+        let err = AptRepositoryWriter::synchronize(&service)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("release lookup: db gone"), "{err}");
+        assert!(err.contains("owner/testrepo: fail"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn should_fail_startup_rebuild_when_release_lookup_fails() {
+        let mut mock_release_store = MockReleaseStore::new();
+        mock_release_store
+            .expect_has_release()
+            .returning(|| Box::pin(async { Err(anyhow::anyhow!("db gone")) }));
+        mock_release_store.expect_insert_release().times(0);
+
+        let service = single_failing_repository_service(mock_release_store);
+        let err = service.rebuild_stored_release().await.unwrap_err();
+        assert!(format!("{err:#}").contains("db gone"));
     }
 
     #[tokio::test]
