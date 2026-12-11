@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, sync::Arc};
+use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 use anyhow::Context;
 
@@ -71,15 +71,18 @@ impl Config {
             pgp_cipher: self.pgp_cipher.build()?,
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            give_up_after: Duration::from_secs(60 * 60 * 24 * 7),
             snapshot: Default::default(),
         };
         let apk_repository_service = domain::ApkRepositoryService {
             config: config.clone(),
+            clock: PhantomData::<chrono::Utc>,
             package_source: github.clone(),
             apk_extractor: ApkReader,
             rsa_signer: self.rsa_signer.build()?,
             release_tracker: storage.clone(),
             apk_package_store: storage.clone(),
+            give_up_after: Duration::from_secs(60 * 60 * 24 * 7),
         };
         apt_repository_service
             .rebuild_stored_release()

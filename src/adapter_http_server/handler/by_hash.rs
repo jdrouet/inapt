@@ -344,6 +344,7 @@ mod tests {
             pgp_cipher: CountingPgp::default(),
             release_tracker: storage.clone(),
             package_store: storage.clone(),
+            give_up_after: std::time::Duration::from_secs(60 * 60 * 24 * 7),
             snapshot: Default::default(),
         }
     }
