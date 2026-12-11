@@ -1821,6 +1821,7 @@ pub(crate) mod tests {
     // A release mixing a gone asset and a temporary failure is re-downloaded until it is scanned.
     #[tokio::test]
     async fn should_skip_gone_deb_asset_and_mark_release_scanned() {
+        let logs = crate::tracing::testing::capture_logs();
         let storage = create_test_storage().await;
         let repos = vec!["owner/repo".to_string()];
         let extractor = || {
@@ -1842,6 +1843,13 @@ pub(crate) mod tests {
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101_1.0.0_amd64.deb"
+            ),
+            "{text}"
         );
         assert_eq!(
             scanned_release_ids(&storage, ReleaseKind::Deb).await,
@@ -1968,6 +1976,7 @@ pub(crate) mod tests {
     async fn should_store_other_apk_release_and_keep_failing_release_unscanned() {
         use crate::domain::prelude::ApkRepositoryReader;
 
+        let logs = crate::tracing::testing::capture_logs();
         let storage = create_test_storage().await;
         let mut extractor = MockApkMetadataExtractor::new();
         extractor.expect_extract_metadata().returning(|path| {
@@ -1986,6 +1995,13 @@ pub(crate) mod tests {
         assert!(
             svc.synchronize().await.is_err(),
             "temporary failure must fail the sync"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains(
+                "unable to download asset, leaving release unscanned repo.owner=owner repo.name=repo release_id=1 asset=pkg-101-1.0.0-r0.apk"
+            ),
+            "{text}"
         );
         assert_eq!(
             scanned_release_ids(&storage, ReleaseKind::Apk).await,
