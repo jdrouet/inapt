@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/jdrouet/inapt/compare/v0.4.0...v0.4.1) - 2026-12-11
+
+### Fixed
+
+- *(tracing)* capture test logs through one global subscriber ([#399](https://github.com/jdrouet/inapt/pull/399))
+
+### Other
+
+- *(e2e)* pass APT helper settings by name ([#406](https://github.com/jdrouet/inapt/pull/406))
+- cache the e2e image's dependency layer with cargo-chef ([#403](https://github.com/jdrouet/inapt/pull/403))
+- pin the Debian e2e images and check them for drift ([#401](https://github.com/jdrouet/inapt/pull/401))
+- drop unused workflow_call trigger from code-checking and testing ([#396](https://github.com/jdrouet/inapt/pull/396))
+
 ## [0.4.0](https://github.com/jdrouet/inapt/compare/v0.3.8...v0.4.0) - 2026-12-10
 
 ### Fixed
