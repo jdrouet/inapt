@@ -180,17 +180,10 @@ where
             }
         }
 
-        // Mark only after every asset is fetched so a failed download is retried;
-        // it must still precede the insert (assets reference github_releases).
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Apk, &releases_to_mark)
+        // Mark only after every asset is fetched so a failed download is retried.
+        self.apk_package_store
+            .insert_scanned_apk_packages(&releases_to_mark, &packages_to_insert)
             .await?;
-
-        if !packages_to_insert.is_empty() {
-            self.apk_package_store
-                .insert_apk_packages(&packages_to_insert)
-                .await?;
-        }
 
         Ok(())
     }
@@ -618,18 +611,10 @@ where
             }
         }
 
-        // Mark only after every asset is fetched so a failed download is retried;
-        // it must still precede the insert (assets reference github_releases).
-        self.release_tracker
-            .mark_releases_scanned(prelude::ReleaseKind::Deb, &releases_to_mark)
+        // Mark only after every asset is fetched so a failed download is retried.
+        self.package_store
+            .insert_scanned_packages(&releases_to_mark, &packages_to_insert)
             .await?;
-
-        // Batch insert all packages
-        if !packages_to_insert.is_empty() {
-            self.package_store
-                .insert_packages(&packages_to_insert)
-                .await?;
-        }
 
         Ok(())
     }
@@ -1075,9 +1060,6 @@ SHA256:
         mock_release_tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mut mock_package_store = MockPackageStore::new();
         // Asset 2 is already cached
@@ -1122,8 +1104,8 @@ SHA256:
             .withf(|id| *id == 1)
             .returning(|_| Box::pin(async { None }));
         mock_package_store
-            .expect_insert_packages()
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .expect_insert_scanned_packages()
+            .returning(|_, _| Box::pin(async { Ok(()) }));
         mock_package_store
             .expect_list_all_packages()
             .returning(|| Box::pin(async { Ok(vec![]) }));
@@ -1849,12 +1831,6 @@ SHA256:
                 scanned.insert(1u64);
                 Box::pin(async move { Ok(scanned) })
             });
-        // mark_releases_scanned should only be called for release 2
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .withf(|_, releases| releases.len() == 1 && releases[0].release_id == 2)
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mut mock_package_store = MockPackageStore::new();
         // find_package_by_asset_id should be called for the new package (release 2, asset 200)
@@ -1863,12 +1839,14 @@ SHA256:
             .withf(|id| *id == 200)
             .times(1)
             .returning(|_| Box::pin(async { None }));
-        // insert_packages should only be called for the new package
+        // only release 2 is marked, and only its new package is inserted
         mock_package_store
-            .expect_insert_packages()
-            .withf(|packages| packages.len() == 1)
+            .expect_insert_scanned_packages()
+            .withf(|releases, packages| {
+                releases.len() == 1 && releases[0].release_id == 2 && packages.len() == 1
+            })
             .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .returning(|_, _| Box::pin(async { Ok(()) }));
         mock_package_store
             .expect_list_all_packages()
             .returning(|| Box::pin(async { Ok(vec![]) }));
@@ -2488,9 +2466,6 @@ SHA256:
         mock_release_tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mut mock_apk_extractor = MockApkMetadataExtractor::new();
         mock_apk_extractor
@@ -2521,10 +2496,10 @@ SHA256:
             .expect_find_apk_package_by_asset_id()
             .returning(|_| Box::pin(async { Ok(None) }));
         mock_apk_store
-            .expect_insert_apk_packages()
-            .withf(|packages| packages.len() == 1 && packages[0].metadata.name == "pkg")
+            .expect_insert_scanned_apk_packages()
+            .withf(|_, packages| packages.len() == 1 && packages[0].metadata.name == "pkg")
             .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
             config,
@@ -2614,10 +2589,6 @@ SHA256:
         mock_release_tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let calls = AtomicUsize::new(0);
         let mut mock_apk_extractor = MockApkMetadataExtractor::new();
@@ -2634,8 +2605,8 @@ SHA256:
             .expect_find_apk_package_by_asset_id()
             .returning(|_| Box::pin(async { Ok(None) }));
         mock_apk_store
-            .expect_insert_apk_packages()
-            .withf(|packages| {
+            .expect_insert_scanned_apk_packages()
+            .withf(|_, packages| {
                 packages.len() == 2
                     && packages[0].asset.asset_id == 12
                     && packages[0].metadata.architecture == "Dists"
@@ -2643,7 +2614,7 @@ SHA256:
                     && packages[1].metadata.architecture == "x86_64"
             })
             .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
             config: apk_reserved_arch_config(),
@@ -2684,10 +2655,6 @@ SHA256:
         mock_release_tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mut mock_apk_store = MockApkPackageStore::new();
         mock_apk_store
@@ -2700,7 +2667,11 @@ SHA256:
                     }))
                 })
             });
-        mock_apk_store.expect_insert_apk_packages().times(0);
+        mock_apk_store
+            .expect_insert_scanned_apk_packages()
+            .withf(|releases, packages| releases.len() == 1 && packages.is_empty())
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
             config: apk_reserved_arch_config(),
@@ -2786,11 +2757,6 @@ SHA256:
                 scanned.insert(1u64);
                 Box::pin(async move { Ok(scanned) })
             });
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .withf(|_, releases| releases.len() == 1 && releases[0].release_id == 2)
-            .times(1)
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mut mock_apk_extractor = MockApkMetadataExtractor::new();
         mock_apk_extractor
@@ -2821,10 +2787,12 @@ SHA256:
             .expect_find_apk_package_by_asset_id()
             .returning(|_| Box::pin(async { Ok(None) }));
         mock_apk_store
-            .expect_insert_apk_packages()
-            .withf(|packages| packages.len() == 1)
+            .expect_insert_scanned_apk_packages()
+            .withf(|releases, packages| {
+                releases.len() == 1 && releases[0].release_id == 2 && packages.len() == 1
+            })
             .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
             config,
@@ -2886,9 +2854,6 @@ SHA256:
         mock_release_tracker
             .expect_filter_scanned_releases()
             .returning(|_, _| Box::pin(async { Ok(std::collections::HashSet::new()) }));
-        mock_release_tracker
-            .expect_mark_releases_scanned()
-            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let mock_apk_extractor = MockApkMetadataExtractor::new();
         // extract_metadata should NOT be called because the package is cached
@@ -2930,9 +2895,9 @@ SHA256:
                 })
             });
         mock_apk_store
-            .expect_insert_apk_packages()
+            .expect_insert_scanned_apk_packages()
             .times(1)
-            .returning(|_| Box::pin(async { Ok(()) }));
+            .returning(|_, _| Box::pin(async { Ok(()) }));
 
         let service = ApkRepositoryService {
             config,

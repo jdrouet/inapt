@@ -115,7 +115,7 @@ One pass over every configured GitHub repository that processes GitHub Releases 
 _Avoid_: refresh, update, poll, import, scan
 
 **Scanned release**:
-A GitHub Release marked, per package format, so later syncs skip it. It is marked only after all its assets were fetched, so a failed download leaves the release to retry on the next sync; a scanned release can still yield no packages.
+A GitHub Release marked, per package format, so later syncs skip it. It is marked only after all its assets were fetched, and only together with its packages, so a failed download or a failed store leaves the release to retry on the next sync; a scanned release can still yield no packages.
 _Avoid_: synced release, processed release, seen release
 
 **Skipped asset**:

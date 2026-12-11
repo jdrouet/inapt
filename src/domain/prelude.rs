@@ -275,13 +275,6 @@ pub trait ReleaseTracker: Send + Sync + 'static {
         kind: ReleaseKind,
         releases: &[ReleaseIdentifier],
     ) -> impl Future<Output = anyhow::Result<std::collections::HashSet<u64>>> + Send;
-
-    /// Mark multiple releases as scanned in a single batch operation.
-    fn mark_releases_scanned(
-        &self,
-        kind: ReleaseKind,
-        releases: &[ReleaseIdentifier],
-    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
 #[cfg(test)]
@@ -298,20 +291,16 @@ mockall::mock! {
             kind: ReleaseKind,
             releases: &[ReleaseIdentifier],
         ) -> impl Future<Output = anyhow::Result<std::collections::HashSet<u64>>> + Send;
-
-        fn mark_releases_scanned(
-            &self,
-            kind: ReleaseKind,
-            releases: &[ReleaseIdentifier],
-        ) -> impl Future<Output = anyhow::Result<()>> + Send;
     }
 }
 
 /// Stores individual packages for incremental updates.
 pub trait PackageStore: Send + Sync + 'static {
-    /// Insert multiple packages into storage in a single batch operation.
-    fn insert_packages(
+    /// Mark the releases scanned for Deb and insert their packages in one transaction;
+    /// on failure neither is stored, so the next sync retries the releases.
+    fn insert_scanned_packages(
         &self,
+        releases: &[ReleaseIdentifier],
         packages: &[Package],
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
@@ -334,8 +323,9 @@ mockall::mock! {
     }
 
     impl PackageStore for PackageStore {
-        fn insert_packages(
+        fn insert_scanned_packages(
             &self,
+            releases: &[ReleaseIdentifier],
             packages: &[Package],
         ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
@@ -450,9 +440,11 @@ mockall::mock! {
 
 /// Stores APK packages for incremental updates.
 pub trait ApkPackageStore: Send + Sync + 'static {
-    /// Insert multiple APK packages in a single batch operation.
-    fn insert_apk_packages(
+    /// Mark the releases scanned for Apk and insert their packages in one transaction;
+    /// on failure neither is stored, so the next sync retries the releases.
+    fn insert_scanned_apk_packages(
         &self,
+        releases: &[ReleaseIdentifier],
         packages: &[ApkPackage],
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
@@ -476,8 +468,9 @@ mockall::mock! {
     }
 
     impl ApkPackageStore for ApkPackageStore {
-        fn insert_apk_packages(
+        fn insert_scanned_apk_packages(
             &self,
+            releases: &[ReleaseIdentifier],
             packages: &[ApkPackage],
         ) -> impl Future<Output = anyhow::Result<()>> + Send;
 

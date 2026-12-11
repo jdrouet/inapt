@@ -492,6 +492,52 @@ impl SqliteStorage {
         Ok(())
     }
 
+    #[tracing::instrument(
+        skip(conn, releases),
+        fields(
+            db.system = "sqlite",
+            db.statement = SQL_INSERT_GITHUB_RELEASES_BATCH,
+            span.type = "sql",
+            otel.kind = "client",
+            releases.count = releases.len()
+        )
+    )]
+    async fn mark_releases_scanned(
+        conn: &mut sqlx::SqliteConnection,
+        kind: crate::domain::prelude::ReleaseKind,
+        releases: &[crate::domain::prelude::ReleaseIdentifier],
+    ) -> anyhow::Result<()> {
+        if releases.is_empty() {
+            return Ok(());
+        }
+
+        let now = Utc::now().to_rfc3339();
+
+        let mut query_builder = sqlx::QueryBuilder::new(SQL_INSERT_GITHUB_RELEASES_BATCH);
+
+        query_builder.push_values(releases, |mut b, release| {
+            b.push_bind(release.release_id as i64)
+                .push_bind(&release.repo_owner)
+                .push_bind(&release.repo_name)
+                .push_bind(&now);
+        });
+
+        // github_releases is the FK target for assets, so it must be written first.
+        query_builder.build().execute(&mut *conn).await?;
+
+        let mut query_builder = sqlx::QueryBuilder::new(SQL_INSERT_SCANNED_RELEASES_BATCH);
+        query_builder.push_values(releases, |mut b, release| {
+            b.push_bind(kind.as_str())
+                .push_bind(release.release_id as i64)
+                .push_bind(&release.repo_owner)
+                .push_bind(&release.repo_name)
+                .push_bind(&now);
+        });
+        query_builder.build().execute(&mut *conn).await?;
+
+        Ok(())
+    }
+
     /// Saves the release and its architectures in one transaction, so a reader never sees a
     /// release without its architectures.
     async fn save_release_to_db(&self, entry: &ReleaseMetadata) -> anyhow::Result<i64> {
@@ -561,69 +607,31 @@ impl crate::domain::prelude::ReleaseTracker for SqliteStorage {
 
         Ok(rows.into_iter().map(|(id,)| id as u64).collect())
     }
-
-    #[tracing::instrument(
-        skip(self, releases),
-        fields(
-            db.system = "sqlite",
-            db.statement = SQL_INSERT_GITHUB_RELEASES_BATCH,
-            span.type = "sql",
-            otel.kind = "client",
-            releases.count = releases.len()
-        )
-    )]
-    async fn mark_releases_scanned(
-        &self,
-        kind: crate::domain::prelude::ReleaseKind,
-        releases: &[crate::domain::prelude::ReleaseIdentifier],
-    ) -> anyhow::Result<()> {
-        if releases.is_empty() {
-            return Ok(());
-        }
-
-        let now = Utc::now().to_rfc3339();
-
-        let mut query_builder = sqlx::QueryBuilder::new(SQL_INSERT_GITHUB_RELEASES_BATCH);
-
-        query_builder.push_values(releases, |mut b, release| {
-            b.push_bind(release.release_id as i64)
-                .push_bind(&release.repo_owner)
-                .push_bind(&release.repo_name)
-                .push_bind(&now);
-        });
-
-        // github_releases is the FK target for assets, so it must be written first.
-        let mut tx = self.pool.begin().await?;
-        query_builder.build().execute(&mut *tx).await?;
-
-        let mut query_builder = sqlx::QueryBuilder::new(SQL_INSERT_SCANNED_RELEASES_BATCH);
-        query_builder.push_values(releases, |mut b, release| {
-            b.push_bind(kind.as_str())
-                .push_bind(release.release_id as i64)
-                .push_bind(&release.repo_owner)
-                .push_bind(&release.repo_name)
-                .push_bind(&now);
-        });
-        query_builder.build().execute(&mut *tx).await?;
-        tx.commit().await?;
-
-        Ok(())
-    }
 }
 
 impl crate::domain::prelude::PackageStore for SqliteStorage {
     #[tracing::instrument(
-        skip(self, packages),
+        skip(self, releases, packages),
         fields(
             db.system = "sqlite",
             db.statement = SQL_INSERT_DEB_ASSETS_BATCH,
             span.type = "sql",
             otel.kind = "client",
+            releases.count = releases.len(),
             packages.count = packages.len()
         )
     )]
-    async fn insert_packages(&self, packages: &[Package]) -> anyhow::Result<()> {
+    async fn insert_scanned_packages(
+        &self,
+        releases: &[crate::domain::prelude::ReleaseIdentifier],
+        packages: &[Package],
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::mark_releases_scanned(&mut tx, crate::domain::prelude::ReleaseKind::Deb, releases)
+            .await?;
+
         if packages.is_empty() {
+            tx.commit().await?;
             return Ok(());
         }
 
@@ -655,7 +663,8 @@ impl crate::domain::prelude::PackageStore for SqliteStorage {
                 .push_bind(&package.metadata.file.sha256);
         });
 
-        query_builder.build().execute(&self.pool).await?;
+        query_builder.build().execute(&mut *tx).await?;
+        tx.commit().await?;
 
         Ok(())
     }
@@ -704,17 +713,27 @@ impl crate::domain::prelude::PackageStore for SqliteStorage {
 
 impl crate::domain::prelude::ApkPackageStore for SqliteStorage {
     #[tracing::instrument(
-        skip(self, packages),
+        skip(self, releases, packages),
         fields(
             db.system = "sqlite",
             db.statement = SQL_INSERT_APK_ASSETS_BATCH,
             span.type = "sql",
             otel.kind = "client",
+            releases.count = releases.len(),
             packages.count = packages.len()
         )
     )]
-    async fn insert_apk_packages(&self, packages: &[ApkPackage]) -> anyhow::Result<()> {
+    async fn insert_scanned_apk_packages(
+        &self,
+        releases: &[crate::domain::prelude::ReleaseIdentifier],
+        packages: &[ApkPackage],
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::mark_releases_scanned(&mut tx, crate::domain::prelude::ReleaseKind::Apk, releases)
+            .await?;
+
         if packages.is_empty() {
+            tx.commit().await?;
             return Ok(());
         }
 
@@ -750,7 +769,8 @@ impl crate::domain::prelude::ApkPackageStore for SqliteStorage {
                 .push_bind(&package.metadata.checksum);
         });
 
-        query_builder.build().execute(&self.pool).await?;
+        query_builder.build().execute(&mut *tx).await?;
+        tx.commit().await?;
 
         Ok(())
     }
@@ -892,10 +912,7 @@ mod tests {
         assert!(scanned.is_empty());
 
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
-                &[releases[0].clone()],
-            )
+            .insert_scanned_packages(&[releases[0].clone()], &[])
             .await
             .unwrap();
 
@@ -908,10 +925,7 @@ mod tests {
         assert!(!scanned.contains(&456));
 
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
-                &[releases[1].clone()],
-            )
+            .insert_scanned_packages(&[releases[1].clone()], &[])
             .await
             .unwrap();
 
@@ -936,7 +950,7 @@ mod tests {
         }];
 
         storage
-            .mark_releases_scanned(ReleaseKind::Deb, &releases)
+            .insert_scanned_packages(&releases, &[])
             .await
             .unwrap();
 
@@ -947,7 +961,7 @@ mod tests {
         assert!(scanned.is_empty(), "deb scan must not hide apk assets");
 
         storage
-            .mark_releases_scanned(ReleaseKind::Apk, &releases)
+            .insert_scanned_apk_packages(&releases, &[])
             .await
             .unwrap();
         for kind in [ReleaseKind::Deb, ReleaseKind::Apk] {
@@ -965,22 +979,19 @@ mod tests {
 
         let storage = create_test_storage().await;
 
-        // Assets reference the release row, so the release must be recorded first.
+        let package = create_test_package(100, 1);
+
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
+            .insert_scanned_packages(
                 &[ReleaseIdentifier {
                     repo_owner: "owner".to_string(),
                     repo_name: "repo".to_string(),
                     release_id: 1,
                 }],
+                &[package],
             )
             .await
             .unwrap();
-
-        let package = create_test_package(100, 1);
-
-        storage.insert_packages(&[package]).await.unwrap();
 
         let found = storage.find_package_by_asset_id(100).await;
         assert!(found.is_some());
@@ -999,10 +1010,12 @@ mod tests {
 
         let storage = create_test_storage().await;
 
-        // Assets reference the release row, so the release must be recorded first.
+        let package1 = create_test_package(100, 1);
+        let package2 = create_test_package(101, 1);
+        let package3 = create_test_package(102, 2);
+
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
+            .insert_scanned_packages(
                 &[
                     ReleaseIdentifier {
                         repo_owner: "owner".to_string(),
@@ -1015,16 +1028,8 @@ mod tests {
                         release_id: 2,
                     },
                 ],
+                &[package1, package2, package3],
             )
-            .await
-            .unwrap();
-
-        let package1 = create_test_package(100, 1);
-        let package2 = create_test_package(101, 1);
-        let package3 = create_test_package(102, 2);
-
-        storage
-            .insert_packages(&[package1, package2, package3])
             .await
             .unwrap();
 
@@ -1059,18 +1064,14 @@ mod tests {
         {
             let storage = SqliteStorage::new(&db_path).await.unwrap();
             storage
-                .mark_releases_scanned(
-                    ReleaseKind::Deb,
+                .insert_scanned_packages(
                     &[ReleaseIdentifier {
                         repo_owner: "owner".into(),
                         repo_name: "repo".into(),
                         release_id: 1,
                     }],
+                    &[amd64.clone(), arm64],
                 )
-                .await
-                .unwrap();
-            storage
-                .insert_packages(&[amd64.clone(), arm64])
                 .await
                 .unwrap();
             storage
@@ -1213,20 +1214,9 @@ mod tests {
 
     #[tokio::test]
     async fn should_keep_latest_release_when_packages_inserted() {
-        use crate::domain::prelude::{ReleaseIdentifier, ReleaseKind};
+        use crate::domain::prelude::ReleaseIdentifier;
 
         let storage = create_test_storage().await;
-        storage
-            .mark_releases_scanned(
-                ReleaseKind::Deb,
-                &[ReleaseIdentifier {
-                    repo_owner: "owner".to_string(),
-                    repo_name: "repo".to_string(),
-                    release_id: 1,
-                }],
-            )
-            .await
-            .unwrap();
         storage
             .insert_release(ReleaseMetadata {
                 origin: "Previous".into(),
@@ -1244,7 +1234,14 @@ mod tests {
             .unwrap();
 
         storage
-            .insert_packages(&[create_test_package(100, 1)])
+            .insert_scanned_packages(
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    release_id: 1,
+                }],
+                &[create_test_package(100, 1)],
+            )
             .await
             .unwrap();
 
@@ -1354,21 +1351,19 @@ mod tests {
 
         let storage = create_test_storage().await;
 
+        let package = create_test_apk_package(200, 1);
+
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
+            .insert_scanned_apk_packages(
                 &[ReleaseIdentifier {
                     repo_owner: "owner".to_string(),
                     repo_name: "repo".to_string(),
                     release_id: 1,
                 }],
+                &[package],
             )
             .await
             .unwrap();
-
-        let package = create_test_apk_package(200, 1);
-
-        storage.insert_apk_packages(&[package]).await.unwrap();
 
         let found = storage.find_apk_package_by_asset_id(200).await.unwrap();
         assert!(found.is_some());
@@ -1409,9 +1404,12 @@ mod tests {
 
         let storage = create_test_storage().await;
 
+        let package1 = create_test_apk_package(200, 1);
+        let package2 = create_test_apk_package(201, 1);
+        let package3 = create_test_apk_package(202, 2);
+
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
+            .insert_scanned_apk_packages(
                 &[
                     ReleaseIdentifier {
                         repo_owner: "owner".to_string(),
@@ -1424,16 +1422,8 @@ mod tests {
                         release_id: 2,
                     },
                 ],
+                &[package1, package2, package3],
             )
-            .await
-            .unwrap();
-
-        let package1 = create_test_apk_package(200, 1);
-        let package2 = create_test_apk_package(201, 1);
-        let package3 = create_test_apk_package(202, 2);
-
-        storage
-            .insert_apk_packages(&[package1, package2, package3])
             .await
             .unwrap();
 
@@ -1446,18 +1436,6 @@ mod tests {
         use crate::domain::prelude::ReleaseIdentifier;
 
         let storage = create_test_storage().await;
-
-        storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
-                &[ReleaseIdentifier {
-                    repo_owner: "owner".to_string(),
-                    repo_name: "repo".to_string(),
-                    release_id: 1,
-                }],
-            )
-            .await
-            .unwrap();
 
         let package = ApkPackage {
             metadata: ApkMetadata {
@@ -1488,7 +1466,17 @@ mod tests {
             },
         };
 
-        storage.insert_apk_packages(&[package]).await.unwrap();
+        storage
+            .insert_scanned_apk_packages(
+                &[ReleaseIdentifier {
+                    repo_owner: "owner".to_string(),
+                    repo_name: "repo".to_string(),
+                    release_id: 1,
+                }],
+                &[package],
+            )
+            .await
+            .unwrap();
 
         let found = storage
             .find_apk_package_by_asset_id(300)
@@ -1519,25 +1507,24 @@ mod tests {
 
         let storage = create_test_storage().await;
 
+        let release = ReleaseIdentifier {
+            repo_owner: "owner".to_string(),
+            repo_name: "repo".to_string(),
+            release_id: 1,
+        };
+        let package_v1 = create_test_apk_package(200, 1);
         storage
-            .mark_releases_scanned(
-                crate::domain::prelude::ReleaseKind::Deb,
-                &[ReleaseIdentifier {
-                    repo_owner: "owner".to_string(),
-                    repo_name: "repo".to_string(),
-                    release_id: 1,
-                }],
-            )
+            .insert_scanned_apk_packages(std::slice::from_ref(&release), &[package_v1])
             .await
             .unwrap();
-
-        let package_v1 = create_test_apk_package(200, 1);
-        storage.insert_apk_packages(&[package_v1]).await.unwrap();
 
         // Same asset id: the second insert replaces the first.
         let mut package_v2 = create_test_apk_package(200, 1);
         package_v2.metadata.version = "2.0.0-r0".to_string();
-        storage.insert_apk_packages(&[package_v2]).await.unwrap();
+        storage
+            .insert_scanned_apk_packages(&[release], &[package_v2])
+            .await
+            .unwrap();
 
         let packages = storage.list_all_apk_packages().await.unwrap();
         assert_eq!(packages.len(), 1);
@@ -1617,10 +1604,6 @@ mod tests {
                 repo_name: "repo".into(),
                 release_id,
             };
-            storage
-                .mark_releases_scanned(ReleaseKind::Deb, &[rel(1), rel(2)])
-                .await
-                .unwrap();
             // Many extra fields: a reload rebuilds the maps, reordering them unless sorted.
             let extras: HashMap<String, Vec<String>> = [
                 ("Depends", vec!["libc6 (>= 2.34)"]),
@@ -1644,7 +1627,10 @@ mod tests {
             for package in &mut packages {
                 package.metadata.control.others = extras.clone();
             }
-            storage.insert_packages(&packages).await.unwrap();
+            storage
+                .insert_scanned_packages(&[rel(1), rel(2)], &packages)
+                .await
+                .unwrap();
             let svc = restart_service(&storage, vec![]);
             svc.synchronize().await.unwrap();
             assert_packages_match_release(&svc).await;
@@ -1836,6 +1822,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(storage.list_all_apk_packages().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn should_retry_deb_release_when_storing_packages_failed() {
+        let storage = create_test_storage().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_deb_insert BEFORE INSERT ON deb_assets \
+             BEGIN SELECT RAISE(ABORT, 'store failed'); END",
+        )
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+
+        let mut source = MockPackageSource::new();
+        source.expect_stream_releases_with_assets().returning(|_| {
+            Box::pin(async {
+                Ok(vec![crate::domain::entity::ReleaseWithAssets {
+                    release_id: 1,
+                    repo_owner: "owner".into(),
+                    repo_name: "repo".into(),
+                    assets: vec![create_test_package(100, 1).asset],
+                }])
+            })
+        });
+        source
+            .expect_fetch_deb()
+            .times(2)
+            .returning(|_| Box::pin(async { Ok(Some(temp_file::empty())) }));
+        let mut extractor = MockDebMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_package(100, 1).metadata) }));
+        let mut svc = restart_service(&storage, vec!["owner/repo".into()]);
+        svc.package_source = source;
+        svc.deb_extractor = extractor;
+
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed store must fail the sync"
+        );
+        assert!(
+            !is_scanned(&storage, ReleaseKind::Deb).await,
+            "deb release marked scanned after failed store"
+        );
+
+        sqlx::query("DROP TRIGGER fail_deb_insert")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        svc.synchronize().await.unwrap();
+        assert!(
+            storage.find_package_by_asset_id(100).await.is_some(),
+            "deb release not stored again after failed store"
+        );
+        assert!(is_scanned(&storage, ReleaseKind::Deb).await);
+    }
+
+    #[tokio::test]
+    async fn should_retry_apk_release_when_storing_packages_failed() {
+        let storage = create_test_storage().await;
+        sqlx::query(
+            "CREATE TRIGGER fail_apk_insert BEFORE INSERT ON apk_assets \
+             BEGIN SELECT RAISE(ABORT, 'store failed'); END",
+        )
+        .execute(&storage.pool)
+        .await
+        .unwrap();
+
+        let mut source = MockPackageSource::new();
+        source
+            .expect_stream_apk_releases_with_assets()
+            .returning(|_| {
+                Box::pin(async {
+                    Ok(vec![crate::domain::entity::ApkReleaseWithAssets {
+                        release_id: 1,
+                        repo_owner: "owner".into(),
+                        repo_name: "repo".into(),
+                        assets: vec![create_test_apk_package(100, 1).asset],
+                    }])
+                })
+            });
+        source
+            .expect_fetch_apk()
+            .times(2)
+            .returning(|_| Box::pin(async { Ok(Some(temp_file::empty())) }));
+        let mut extractor = MockApkMetadataExtractor::new();
+        extractor
+            .expect_extract_metadata()
+            .returning(|_| Box::pin(async { Ok(create_test_apk_package(100, 1).metadata) }));
+        let svc = apk_service(&storage, source, extractor);
+
+        assert!(
+            svc.synchronize().await.is_err(),
+            "failed store must fail the sync"
+        );
+        assert!(
+            !is_scanned(&storage, ReleaseKind::Apk).await,
+            "apk release marked scanned after failed store"
+        );
+
+        sqlx::query("DROP TRIGGER fail_apk_insert")
+            .execute(&storage.pool)
+            .await
+            .unwrap();
+        svc.synchronize().await.unwrap();
+        assert!(
+            storage
+                .find_apk_package_by_asset_id(100)
+                .await
+                .unwrap()
+                .is_some(),
+            "apk release not stored again after failed store"
+        );
+        assert!(is_scanned(&storage, ReleaseKind::Apk).await);
     }
 
     #[derive(Clone, Copy)]
@@ -2105,6 +2205,11 @@ mod tests {
             MockApkMetadataExtractor::new(),
         );
         svc.synchronize().await.unwrap();
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Apk).await,
+            vec![1, 2],
+            "releases whose assets are all gone must still be marked scanned"
+        );
         let text = logs.text();
         assert!(
             text.contains(
@@ -2122,6 +2227,11 @@ mod tests {
         svc.package_source =
             deb_gone_source(&[(100, Fetch::Gone), (101, Fetch::Gone), (200, Fetch::Gone)]);
         svc.synchronize().await.unwrap();
+        assert_eq!(
+            scanned_release_ids(&storage, ReleaseKind::Deb).await,
+            vec![1, 2],
+            "releases whose assets are all gone must still be marked scanned"
+        );
         let text = logs.text();
         assert!(
             text.contains(
