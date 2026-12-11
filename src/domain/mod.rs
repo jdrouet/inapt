@@ -560,7 +560,7 @@ where
         }
 
         // When every repo fails the published release is still current, unless none is stored:
-        // that is a fresh install, so publish the empty one.
+        // that is a fresh install, so publish the empty one. A failed lookup keeps it too.
         let all_failed = !errors.is_empty() && errors.len() == self.config.repositories.len();
         let rebuild = if all_failed {
             match self.release_storage.has_release().await {
@@ -1235,6 +1235,7 @@ SHA256:
         let mut mock_release_store = MockReleaseStore::new();
         mock_release_store
             .expect_has_release()
+            .times(1)
             .returning(|| Box::pin(async { Ok(true) }));
         mock_release_store.expect_insert_release().times(0);
 
