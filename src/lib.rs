@@ -80,6 +80,10 @@ impl Config {
             release_tracker: storage.clone(),
             apk_package_store: storage.clone(),
         };
+        apt_repository_service
+            .rebuild_stored_release()
+            .await
+            .context("unable to rebuild the stored release")?;
         Ok(Application {
             github,
             http_server: self
