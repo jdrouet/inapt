@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/jdrouet/inapt/compare/v0.4.2...v0.4.3) - 2026-12-12
+
+### Added
+
+- publish a release without an asset that has kept failing for 7 days ([#432](https://github.com/jdrouet/inapt/pull/432))
+
+### Fixed
+
+- *(ci)* add workflow permission ([#437](https://github.com/jdrouet/inapt/pull/437))
+- *(ci)* add permission in tests ([#438](https://github.com/jdrouet/inapt/pull/438))
+- retry a release whose package couldn't be read ([#434](https://github.com/jdrouet/inapt/pull/434))
+- publish other releases when one release fails to download ([#429](https://github.com/jdrouet/inapt/pull/429))
+
+### Other
+
+- *(deps)* bump walkdir from 2.5.1 to 3.0.0 ([#426](https://github.com/jdrouet/inapt/pull/426))
+
 ## [0.4.2](https://github.com/jdrouet/inapt/compare/v0.4.1...v0.4.2) - 2026-12-11
 
 ### Fixed
