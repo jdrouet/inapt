@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/jdrouet/inapt/compare/v0.4.3...v0.4.4) - 2026-12-17
+
+### Other
+
+- *(deps)* bump walkdir from 3.0.0 to 3.1.1 ([#443](https://github.com/jdrouet/inapt/pull/443))
+- *(deps)* bump tokio from 1.54.1 to 1.54.2 ([#444](https://github.com/jdrouet/inapt/pull/444))
+
 ## [0.4.3](https://github.com/jdrouet/inapt/compare/v0.4.2...v0.4.3) - 2026-12-12
 
 ### Added
